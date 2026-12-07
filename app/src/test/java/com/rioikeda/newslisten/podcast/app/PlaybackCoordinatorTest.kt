@@ -3383,4 +3383,33 @@ class PlaybackCoordinatorTest {
 
         assertIdleStopChangesNothingThenStarts(coordinator, player, apiClient, position.store, p1) { fetchFails = false }
     }
+
+    // --- オフラインで未キャッシュの再試行（android-contract-08） ---
+
+    @Test
+    fun `android-contract-08 shared-session-04 オフラインで未キャッシュのErroredからretryしても取得せずSourceUnavailableのまま`() = runTest {
+        val (pA, pB) = listOf("pA", "pB").map { podcast(id = it) }
+        val apiClient = queueApiClient(pA, pB)
+        val networkMonitor = StubNetworkMonitor(initialIsOnline = true)
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(apiClient, player, networkMonitor = networkMonitor)
+        coordinator.playNow(pA)
+        coordinator.addToQueue(pB)
+        networkMonitor.setOnline(false)
+        emit(player, PlaybackState.Ended(300.0))
+        assertEquals(erroredIdOnly("pB", SessionErrorReason.SourceUnavailable), coordinator.session.value)
+        assertEquals(pB, coordinator.queue.value.current)
+        val fetchesBefore = apiClient.fetchPodcastCalls.toList()
+        val preparesBefore = player.prepareCalls.size
+
+        coordinator.retry()
+        runCurrent()
+
+        assertEquals(erroredIdOnly("pB", SessionErrorReason.SourceUnavailable), coordinator.session.value)
+        assertEquals(fetchesBefore, apiClient.fetchPodcastCalls)
+        assertEquals(preparesBefore, player.prepareCalls.size)
+        assertEquals(pB, coordinator.queue.value.current)
+        assertSharedInv01(coordinator)
+        coordinator.stopForSubjectLeave()
+    }
 }
