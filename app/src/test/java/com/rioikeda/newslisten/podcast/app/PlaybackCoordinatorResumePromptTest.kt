@@ -458,6 +458,83 @@ class PlaybackCoordinatorResumePromptTest {
         s.coordinator.stopForSubjectLeave()
     }
 
+    @Test
+    fun `shared-sync-15 確認の表示中に同じepisodeの開始を要求すると確認が消え閉じた確認から選んでも何もしない`() = runTest {
+        val s = givenPausedWithOtherDeviceRecord()
+        s.showPrompt()
+        val writesBefore = store.writes.size
+        val gate = CompletableDeferred<Unit>()
+        fetchGate = gate
+
+        launch { s.coordinator.playNow("p1") }
+        runCurrent()
+
+        assertNull("取得が終わる前に確認が消えている", s.coordinator.resumePrompt.value)
+        s.coordinator.choosePosition(ResumeChoice.OtherDevice)
+        s.coordinator.choosePosition(ResumeChoice.ThisDevice)
+        assertTrue("seek しない", s.player.seekCalls.isEmpty())
+        assertEquals("play しない", s.playCountBefore, s.player.playCallCount)
+        assertEquals("記録しない", writesBefore, store.writes.size)
+
+        gate.complete(Unit)
+        runCurrent()
+    }
+
+    @Test
+    fun `shared-sync-15 別の入口から再生が始まると確認が消え再生は止められず閉じた確認から記録しない`() = runTest {
+        val s = givenPausedWithOtherDeviceRecord()
+        s.showPrompt()
+        val writesBefore = store.writes.size
+        val pausesBefore = s.player.pauseCallCount
+
+        emit(s.player, PlaybackState.Playing(30.0, 600.0))
+
+        assertNull(s.coordinator.resumePrompt.value)
+        s.coordinator.choosePosition(ResumeChoice.OtherDevice)
+        s.coordinator.choosePosition(ResumeChoice.ThisDevice)
+        runCurrent()
+        assertEquals("pause しない", pausesBefore, s.player.pauseCallCount)
+        assertEquals("再生中のまま", PlaybackState.Playing(30.0, 600.0), s.player.state.value)
+        assertTrue("session は Active のまま", s.coordinator.session.value is PlaybackSession.Active)
+        assertTrue("seek しない", s.player.seekCalls.isEmpty())
+        assertEquals("play しない", s.playCountBefore, s.player.playCallCount)
+        assertEquals("記録しない", writesBefore, store.writes.size)
+
+        s.coordinator.stopForSubjectLeave()
+    }
+
+    @Test
+    fun `shared-sync-15 確認が閉じた後の周期の契機では今の位置を記録する`() = runTest {
+        val s = givenPausedWithOtherDeviceRecord()
+        s.showPrompt()
+        // 再生の開始より前に基準を取る。後で取ると、確認が残って選択が書いた 1 件を基準に含めてしまう。
+        val writesBefore = store.writes.size
+
+        emit(s.player, PlaybackState.Playing(30.0, 600.0))
+        s.coordinator.choosePosition(ResumeChoice.ThisDevice)
+        advanceTimeBy(15_000)
+        runCurrent()
+
+        assertEquals("増えるのは周期の 1 件だけ", writesBefore + 1, store.writes.size)
+        val last = store.writes.last()
+        assertEquals(Triple("u1", "p1", 30.0), Triple(last.subjectId, last.episodeId, last.seconds))
+        assertEquals("play しない", s.playCountBefore, s.player.playCallCount)
+        assertNull(s.coordinator.resumePrompt.value)
+
+        s.coordinator.stopForSubjectLeave()
+    }
+
+    @Test
+    fun `shared-sync-15 一時停止のまま時間が進んでも確認は残る`() = runTest {
+        val s = givenPausedWithOtherDeviceRecord()
+        s.showPrompt()
+
+        advanceTimeBy(10 * 60 * 1000L)
+        runCurrent()
+
+        assertEquals(ResumePrompt("p1", 30.0, 90.0), s.coordinator.resumePrompt.value)
+    }
+
     // --- 画面のボタン以外の入口・再起動 ---
 
     @Test
