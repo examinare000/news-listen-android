@@ -104,6 +104,8 @@ class PlaybackQueueConformanceTest {
         val result = queue.add(ep("b"))
 
         assertEquals(listOf(ep("a"), ep("b")), result.items)
+        assertEquals(queue, result)
+        assertEquals(ep("a"), result.current)
     }
 
     // --- playNext ---
@@ -330,6 +332,9 @@ class PlaybackQueueConformanceTest {
         val result = queue.moveUpNext(from = 1, toOffset = 1)
 
         assertEquals(listOf(ep("b"), ep("c"), ep("d")), result.upNext)
+        assertEquals(queue, result)
+        assertEquals(ep("a"), result.current)
+        assertEquals(listOf(ep("a"), ep("b"), ep("c"), ep("d")), result.items)
     }
 
     @Test
@@ -397,6 +402,7 @@ class PlaybackQueueConformanceTest {
         assertEquals(listOf(ep("a"), ep("b"), ep("c")), result.items)
         assertEquals(0, result.currentIndex)
         assertEquals(ep("a"), result.current)
+        assertEquals(listOf(ep("b"), ep("c")), result.upNext)
     }
 }
 
