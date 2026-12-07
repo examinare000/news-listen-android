@@ -104,6 +104,28 @@ class PositionQueriesTest {
     }
 
     @Test
+    fun `shared-resume-08 shared-resume-09 shared-resume-10 shared-resume-11 shared-resume-12 候補を正本の値で選び書かず送らない`() = runTest {
+        data class Row(val id: String, val deviceAt: Instant?, val serverAt: String?, val expected: Double)
+        val rows = listOf(
+            Row("shared-resume-08", t2, iso1, 50.0),
+            Row("shared-resume-09", t1, iso2, 120.0),
+            Row("shared-resume-10", t1, null, 50.0),
+            Row("shared-resume-11", t1, iso1, 50.0),
+            Row("shared-resume-12", null, iso1, 120.0),
+        )
+
+        for (row in rows) {
+            val rowStore = FakePositionStore()
+            row.deviceAt?.let { rowStore.seed(deviceRecord(50.0, it)) }
+
+            val candidate = PositionQueries(rowStore).resumeCandidate("u1", positionEpisode("p1", 120.0, row.serverAt))
+
+            assertEquals(row.id, row.expected, candidate, 0.0)
+            assertTrue("${row.id}: 書いている", rowStore.writes.isEmpty() && rowStore.markSentCalls.isEmpty() && rowStore.adoptCalls.isEmpty())
+        }
+    }
+
+    @Test
     fun `android-possync-23 shared-sync-10 latestRecordは主体とepisodeの端末の記録をそのまま返す`() = runTest {
         store.seed(deviceRecord(40.0, t2))
 
