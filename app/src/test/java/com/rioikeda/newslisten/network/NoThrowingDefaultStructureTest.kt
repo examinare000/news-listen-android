@@ -385,6 +385,86 @@ class NoThrowingDefaultStructureTest {
         assertFalse(positionWiringViolations(correct.replace("positionCommands.discardSubject(it)", "Unit")).isEmpty())
     }
 
+    /** 失効の通知・離脱の起動・後始末と音声の回収の向き先（`AppContainer` の source の文字列）の欠けを返す。 */
+    private fun departureWiringViolations(code: String): List<String> {
+        val targets = mapOf(
+            "onUnauthorized" to "authSession.onUnauthorized(",
+            "stopPlayback" to "stopForSubjectLeave(",
+            "cancelDownloads" to "offlineLibrary.cancelDownloads(",
+            "removeAudio" to "offlineLibrary.removeSubject(",
+            "clearPreferences" to "preferencesSync.clearSubjectScoped(",
+            "resetFcm" to "fcmTokenRegistrar.onLogout(",
+            "reclaimAudio" to "offlineLibrary.reclaim(",
+        )
+        // lambdaBodyOf は入れ子の `}` で本体が切れるので、括弧の対応を数えて本体を取り出す。
+        val violations = targets.filterNot { (name, target) ->
+            val open = Regex("""\b$name\s*=\s*\{""").find(code)?.range?.last ?: return@filterNot false
+            val close = closingIndexOf(code, open)
+            close >= 0 && code.substring(open + 1, close).contains(target)
+        }.map { (name, target) -> "$name の本体が $target を呼ばない" }.toMutableList()
+        if (!Regex("""\bonSubjectLeave\s*=\s*subjectCleanup::start\b""").containsMatchIn(code)) {
+            violations += "onSubjectLeave が subjectCleanup::start でない"
+        }
+        return violations
+    }
+
+    @Test
+    fun `shared-leave-01 shared-leave-02 android-contract-14 AppContainerは失効の通知と離脱の後始末と回収を実体へつなぐ`() {
+        val root = resolveMainSourceRoot()
+        val file = root.walkTopDown().firstOrNull { it.name == "AppContainer.kt" }
+            ?: error("走査ルート $root に AppContainer.kt が見つからない（vacuous pass ガード）")
+        val code = file.readText().withoutCommentLines()
+
+        assertEquals(emptyList<String>(), departureWiringViolations(code))
+    }
+
+    @Test
+    fun `shared-leave-01 shared-leave-02 android-contract-14 離脱の結線の検査は正しい形を通し向き先の差し替えと欠落を落とす`() {
+        val correct = """
+            onUnauthorized = { attachedToken -> authSession.onUnauthorized(attachedToken) },
+            stopPlayback = { _podcastViewModel.stopForSubjectLeave() },
+            cancelDownloads = { offlineLibrary.cancelDownloads(it) },
+            removeAudio = { offlineLibrary.removeSubject(it) },
+            clearPreferences = { preferencesSync.clearSubjectScoped() },
+            resetFcm = { fcmTokenRegistrar.onLogout() },
+            onSubjectLeave = subjectCleanup::start,
+            reclaimAudio = { offlineLibrary.reclaim(it) },
+        """.trimIndent()
+        assertEquals(emptyList<String>(), departureWiringViolations(correct))
+
+        val replacements = listOf(
+            "authSession.onUnauthorized(attachedToken)" to "Unit",
+            "_podcastViewModel.stopForSubjectLeave()" to "Unit",
+            "offlineLibrary.cancelDownloads(it)" to "Unit",
+            "offlineLibrary.removeSubject(it)" to "Unit",
+            "preferencesSync.clearSubjectScoped()" to "Unit",
+            "fcmTokenRegistrar.onLogout()" to "Unit",
+            "subjectCleanup::start" to "{ }",
+            "offlineLibrary.reclaim(it)" to "Unit",
+        )
+        for ((target, other) in replacements) {
+            assertEquals("$target を替えた", 1, departureWiringViolations(correct.replace(target, other)).size)
+        }
+        assertFalse("名前が無い", departureWiringViolations(correct.replace("removeAudio =", "other =")).isEmpty())
+
+        val nested = correct.replace(
+            "{ offlineLibrary.removeSubject(it) }",
+            "{ subject -> subject.let { log(it) }; offlineLibrary.removeSubject(subject) }",
+        )
+        assertEquals("入れ子の後の向き先も本体に入る", emptyList<String>(), departureWiringViolations(nested))
+        assertFalse(
+            "入れ子の後の向き先が無い",
+            departureWiringViolations(nested.replace("offlineLibrary.removeSubject(subject)", "Unit")).isEmpty(),
+        )
+        assertFalse(
+            "向き先が lambda の外にある",
+            departureWiringViolations(
+                correct.replace("removeAudio = { offlineLibrary.removeSubject(it) },", "removeAudio = { },\nofflineLibrary.removeSubject(id)"),
+            ).isEmpty(),
+        )
+        assertFalse("本体が閉じていない", departureWiringViolations("removeAudio = { offlineLibrary.removeSubject(it)").isEmpty())
+    }
+
     /** `DataStorePositionStore(`・`PositionCommands(`・`PositionQueries(` の構築が 1 回ずつで、同じ store の値を両方へ渡しているかの違反を返す。 */
     private fun positionStoreWiringViolations(code: String): List<String> {
         val violations = mutableListOf<String>()
