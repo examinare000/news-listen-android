@@ -1,0 +1,4 @@
+# takt の作業ツリーへ配る gitignore 資産（1 行 1 相対パス。配備元は project-context の「- local checkout:」）。
+# gradle のビルドに要る（SDK の場所と Firebase の設定。無いとテストの手前で止まる）
+local.properties
+app/google-services.json
