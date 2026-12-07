@@ -11,6 +11,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -190,6 +191,33 @@ class PositionCommandsTest {
             val stored = caseStore.recordOf("u1", "p1")
             assertEquals("${failure::class.simpleName}: 記録は残る", 12.5, stored!!.seconds, 0.0)
             assertEquals("${failure::class.simpleName}: unsent", !expectSent, stored.unsent)
+        }
+    }
+
+    @Test
+    fun `shared-sync-05 401・403・429・500・decode失敗の後は時間を進めても送信を再試行しない`() = runTest {
+        val failures = listOf<ApiException>(
+            ApiException.Unauthorized(),
+            ApiException.HttpError(403),
+            ApiException.RateLimited(null),
+            ApiException.ServerError(500),
+            ApiException.DecodingError(RuntimeException("x")),
+        )
+        for (failure in failures) {
+            val name = failure::class.simpleName
+            val caseStore = FakePositionStore()
+            val api = FakePodcastApi(onUpdatePlaybackPosition = { _, _ -> throw failure })
+            val commands = commandsFor(api, caseStore)
+
+            commands.record("u1", "p1", 12.5)
+            runCurrent()
+            assertEquals("$name: 記録の直後の送信は 1 回", 1, api.updatePlaybackPositionCalls.size)
+
+            advanceTimeBy(24 * 60 * 60 * 1000L)
+            runCurrent()
+
+            assertEquals("$name: 時間の経過では送り直さない", 1, api.updatePlaybackPositionCalls.size)
+            assertTrue("$name: 未送信のまま残る", caseStore.recordOf("u1", "p1")!!.unsent)
         }
     }
 
