@@ -125,6 +125,7 @@ class SubjectCleanupDepartureTest {
         val podcastApi: FakePodcastApiClient,
         val deviceTokenApi: FakeDeviceTokenApi,
         val serverLogoutTokens: List<String>,
+        val fcmTokenRegistrar: FcmTokenRegistrar,
     )
 
     private fun user(userId: String?) =
@@ -217,6 +218,7 @@ class SubjectCleanupDepartureTest {
         )
         return Launch(
             session, coordinator, audio, audioStore, positionStore, player, podcastApi, deviceTokenApi, serverLogoutTokens,
+            fcmTokenRegistrar,
         )
     }
 
@@ -328,6 +330,10 @@ class SubjectCleanupDepartureTest {
             assertNothingSent(app, before)
             assertNull(device.sessionStore.load())
             assertEquals(listOf("token-a"), app.serverLogoutTokens)
+
+            assertEquals("前提: 認証の確立でトークンを登録している", 1, before.tokenRegistrations)
+            app.fcmTokenRegistrar.onNewToken("fcm-token-2")
+            assertEquals("離脱の後の onNewToken が登録した", before.tokenRegistrations, app.deviceTokenApi.registerCalls.size)
         } finally {
             app.coordinator.stopForSubjectLeave()
         }
@@ -451,11 +457,13 @@ class SubjectCleanupDepartureTest {
         )
         val bUnsent = bSent.copy(unsent = true)
         listOf(aUnsent, bUnsent).forEach(device.positions::seed)
+        assertTrue(app.audio.save("B", "p9", byteArrayOf(9)))
 
         app.session.refreshAuth()
         runCurrent()
 
         assertEquals(AuthState.Unknown, app.session.authState.value)
+        assertEquals("音声のディレクトリの一覧", setOf("B"), cachedSubjects())
         assertEquals(emptyList<Pair<String, Double>>(), app.podcastApi.updatePlaybackPositionCalls)
         assertEquals(listOf(aUnsent, bUnsent), device.positions.all())
 
