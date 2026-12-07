@@ -451,11 +451,13 @@ class SubjectCleanupDepartureTest {
         )
         val bUnsent = bSent.copy(unsent = true)
         listOf(aUnsent, bUnsent).forEach(device.positions::seed)
+        assertTrue(app.audio.save("B", "p9", byteArrayOf(9)))
 
         app.session.refreshAuth()
         runCurrent()
 
         assertEquals(AuthState.Unknown, app.session.authState.value)
+        assertEquals("音声のディレクトリの一覧", setOf("B"), cachedSubjects())
         assertEquals(emptyList<Pair<String, Double>>(), app.podcastApi.updatePlaybackPositionCalls)
         assertEquals(listOf(aUnsent, bUnsent), device.positions.all())
 
