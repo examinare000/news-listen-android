@@ -48,6 +48,9 @@ class FakePlayerController : PlayerController {
     /** seekTo に渡された秒数の呼び出し履歴。 */
     val seekCalls: MutableList<Double> = mutableListOf()
 
+    /** seekTo と play の呼出の順（`"seekTo"`・`"play"`）。他の呼出は記録しない。 */
+    val seekAndPlayCalls: MutableList<String> = mutableListOf()
+
     /** setSpeed に渡された倍率の呼び出し履歴。 */
     val speedCalls: MutableList<Float> = mutableListOf()
 
@@ -75,6 +78,7 @@ class FakePlayerController : PlayerController {
     override fun play() {
         checkNotReleased()
         playCallCount++
+        seekAndPlayCalls.add("play")
     }
 
     override fun pause() {
@@ -83,6 +87,7 @@ class FakePlayerController : PlayerController {
 
     override fun seekTo(seconds: Double) {
         seekCalls.add(seconds)
+        seekAndPlayCalls.add("seekTo")
         _positionSeconds.value = seconds
     }
 
