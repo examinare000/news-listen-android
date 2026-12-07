@@ -2,6 +2,7 @@ package com.rioikeda.newslisten.auth.app
 
 import com.rioikeda.newslisten.auth.FakeApiClient
 import com.rioikeda.newslisten.auth.domain.AuthState
+import com.rioikeda.newslisten.core.ApiException
 import com.rioikeda.newslisten.core.Difficulty
 import com.rioikeda.newslisten.core.PlaybackSpeed
 import com.rioikeda.newslisten.model.LoginResponse
@@ -60,7 +61,7 @@ import org.junit.Before
 import org.junit.Test
 
 /**
- * 主体の離脱（logout・失効・直接交代）の事後条件を、`di/AppContainer` と同じ向き先の実物でつないで観測する。
+ * 主体の離脱（logout・失効・直接交代）の事後条件と、主体の確定からの回収を、`di/AppContainer` と同じ向き先の実物でつないで観測する。
  * 差し替えるのは port の向こうだけ。音声の保存先は、ディレクトリそのものの有無を見るために実ファイルを使う。
  *
  * 進めるのは `runCurrent()` だけにする: 再生中の位置同期は周期の timer で、仮想時間を流しきると終わらない。
@@ -387,5 +388,82 @@ class SubjectCleanupDepartureTest {
         } finally {
             app.coordinator.stopForSubjectLeave()
         }
+    }
+
+    @Test
+    fun `shared-leave-06 離脱の後にAへ書かれた音声は次の起動の確定でディレクトリごと消える`() = runTest {
+        val device = Device(token = "token-a")
+        val app = launchApp(device, onMe = { user("A") })
+        try {
+            givenAPlaying(app, device)
+            app.session.logout()
+            runCurrent()
+            // 離脱の後に完了したダウンロードの書込。
+            assertTrue(app.audio.save("A", "p2", byteArrayOf(2)))
+            device.sessionStore.save("token-b")
+            assertEquals(setOf("A", "B"), cachedSubjects())
+
+            val next = launchApp(device, onMe = { user("B") })
+            next.session.refreshAuth()
+            runCurrent()
+
+            assertEquals("音声のディレクトリの一覧", setOf("B"), cachedSubjects())
+            assertTrue(next.audio.isCached("B", "p9"))
+        } finally {
+            app.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    /** `user_id` を持たない確定の前提。A と B の音声と位置の記録がある端末で起動する。 */
+    private suspend fun TestScope.assertAllAssetsReclaimedFor(userId: String?) {
+        val device = Device(token = "token-a")
+        val app = launchApp(device, onMe = { user(userId) })
+        assertTrue(app.audio.save("A", "p1", byteArrayOf(1)))
+        assertTrue(app.audio.save("B", "p9", byteArrayOf(9)))
+        listOf(aUnsent, aSent, bSent).forEach(device.positions::seed)
+        assertEquals(setOf("A", "B"), cachedSubjects())
+
+        app.session.refreshAuth()
+        runCurrent()
+
+        assertTrue(app.session.authState.value is AuthState.Authenticated)
+        assertEquals("音声のディレクトリの一覧", emptySet<String>(), cachedSubjects())
+        assertEquals(emptyList<PositionRecord>(), device.positions.all())
+    }
+
+    @Test
+    fun `shared-leave-10 user_idが欠落した確定は全主体の資産を消す`() = runTest {
+        assertAllAssetsReclaimedFor(userId = null)
+    }
+
+    @Test
+    fun `shared-leave-10 user_idの形式が不正な確定は全主体の資産を消す`() = runTest {
+        assertAllAssetsReclaimedFor(userId = "bad id!")
+    }
+
+    @Test
+    fun `shared-leave-13 未確定の間は回収も再送もせず確定の後に今の主体の分だけ再送する`() = runTest {
+        val device = Device(token = "token-a")
+        var online = false
+        val app = launchApp(
+            device,
+            onMe = { if (online) user("A") else throw ApiException.NetworkError(RuntimeException("offline")) },
+        )
+        val bUnsent = bSent.copy(unsent = true)
+        listOf(aUnsent, bUnsent).forEach(device.positions::seed)
+
+        app.session.refreshAuth()
+        runCurrent()
+
+        assertEquals(AuthState.Unknown, app.session.authState.value)
+        assertEquals(emptyList<Pair<String, Double>>(), app.podcastApi.updatePlaybackPositionCalls)
+        assertEquals(listOf(aUnsent, bUnsent), device.positions.all())
+
+        online = true
+        app.session.refreshAuth()
+        runCurrent()
+
+        assertEquals(listOf("p1" to aUnsent.seconds), app.podcastApi.updatePlaybackPositionCalls)
+        assertNull(device.positions.recordOf("B", "p1"))
     }
 }
