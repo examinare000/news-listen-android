@@ -20,6 +20,7 @@ import com.rioikeda.newslisten.podcast.app.newPositionWiring
 import com.rioikeda.newslisten.podcast.domain.PlaybackSession
 import com.rioikeda.newslisten.podcast.ui.PodcastViewModel
 import com.rioikeda.newslisten.preferences.InMemoryPreferencesStore
+import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -66,6 +67,8 @@ internal fun playableWithContent(id: String): Episode.Playable = Episode.Playabl
  *
  * [NowPlaying] の `segments`・`vocabulary`・`quiz` は [Episode.Playable] の読み取り専用 list をそのまま持つ。
  * 型の上では List でも実体が書き換え可能だと、読み手が cast して `session` の中身まで変えられる。
+ *
+ * あわせて、画面が再生の中の型を参照せず、再生中を [NowPlaying] から読むことをソースの構造で検証する（android-contract-19）。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class NowPlayingEncapsulationTest {
@@ -162,5 +165,49 @@ class NowPlayingEncapsulationTest {
         val playerNames = PlayerController::class.java.methods.map { it.name }.toSet()
         assertFalse("getOnPlayback" + "Completed" in playerNames)
         assertFalse("setOnPlayback" + "Completed" in playerNames)
+    }
+
+    /** 画面のソース（各 context の `ui/` と `MainActivity.kt`・`AppScaffold.kt`）。ファイル名 → 本文。 */
+    private fun screenSources(): Map<String, String> {
+        val root = listOf(
+            File("app/src/main/java/com/rioikeda/newslisten"),
+            File("src/main/java/com/rioikeda/newslisten"),
+        ).firstOrNull { it.isDirectory } ?: error("走査ルートが見つからない（cwd=${File(".").canonicalPath}）")
+        val inUi = root.listFiles().orEmpty()
+            .map { File(it, "ui") }
+            .flatMap { ui -> ui.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList() }
+        val entries = listOf("MainActivity.kt", "AppScaffold.kt").map { File(root, it) }
+        return (inUi + entries.filter { it.isFile }).associate { it.name to it.readText() }
+    }
+
+    /** 画面が持ってはいけない語（再生の中の型と旧い名前）を含むファイルと語を返す。コメントの言及も数える。 */
+    private fun screenReferenceViolations(sources: Map<String, String>): List<String> {
+        // 旧い名前は、この名前の残りを探す全文検索に当たらないように分けて書く。
+        val forbidden = listOf("PlaybackSession", "PlaybackQueue", "current" + "Podcast")
+        return sources.flatMap { (name, code) ->
+            forbidden.filter { Regex("""\b$it\b""").containsMatchIn(code) }.map { "$name: $it" }
+        }
+    }
+
+    @Test
+    fun `android-contract-19 画面はセッションとキューの型と旧い現在のpodcastの名前を参照せず再生中をnowPlayingから読む`() {
+        val sources = screenSources()
+        for (required in listOf("QueueSheet.kt", "MainActivity.kt", "AppScaffold.kt")) {
+            assertTrue("$required が画面の走査の対象に無い（vacuous pass ガード）", required in sources)
+        }
+
+        assertEquals(emptyList<String>(), screenReferenceViolations(sources))
+        assertTrue("QueueSheet が nowPlaying を読んでいない", sources.getValue("QueueSheet.kt").contains(".nowPlaying"))
+    }
+
+    @Test
+    fun `android-contract-19 画面の検査は禁止の語を含む文字列を落とし正しい形を通す`() {
+        val ok = mapOf("Screen.kt" to "val nowPlaying by viewModel.nowPlaying.collectAsState()")
+        assertEquals(emptyList<String>(), screenReferenceViolations(ok))
+
+        for (word in listOf("PlaybackSession", "PlaybackQueue", "current" + "Podcast")) {
+            val bad = mapOf("Screen.kt" to "val value = viewModel.$word")
+            assertEquals(listOf("Screen.kt: $word"), screenReferenceViolations(bad))
+        }
     }
 }
