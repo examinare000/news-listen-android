@@ -160,7 +160,7 @@ class PodcastViewModel(
     /** キュー末尾に追加する（「キューに追加」）。正本: PodcastViewModel.swift:294-301（addToQueue）。 */
     suspend fun addToQueue(episodeId: String): Unit = coordinator.addToQueue(episodeId)
 
-    /** キューから取り除く。正本: PodcastViewModel.swift:313-315（removeFromQueue）。 */
+    /** キューから取り除く。現在の id のときは再生を止める（shared-session-18）。 */
     suspend fun removeFromQueue(episodeId: String): Unit = coordinator.removeFromQueue(episodeId)
 
     /** 待機列の中で 1 つ前へ動かす。 */
