@@ -839,28 +839,281 @@ class PlaybackCoordinatorTest {
         coordinator.stopForSubjectLeave()
     }
 
-    @Test
-    fun removeFromQueueで現在再生中のidを渡してもキューモデルの更新のみで実際の再生は継続する() = runTest {
-        // iOS 準拠（PodcastViewModel.swift:313-315）: removeFromQueue は queue.remove(id:) を
-        // 呼ぶだけの純粋なキュー操作で、実際の再生（AVPlayer/PlayerController）には触れない。
-        // キューモデル上は次の要素が currentIndex に昇格するが、nowPlaying/実再生は不変。
+    /** 位置の送信か player の停止が呼ばれた時点のキュー。 */
+    private data class CallWithQueue(val call: String, val itemIds: List<String>, val currentId: String?)
+
+    /**
+     * 現在の id の削除を観測する組。組むだけで再生は始めない
+     * （位置同期のタイマーを張る手順は、後片付けを持つ各テストの try の中で呼ぶため）。
+     */
+    private inner class RemovalScene(scope: TestScope) {
         val p1 = podcast(id = "p1")
         val p2 = podcast(id = "p2")
-        val apiClient = queueApiClient(p1, p2)
+        val events = mutableListOf<CallWithQueue>()
+        var p2FetchFails = false
+        val apiClient = FakePodcastApiClient(
+            onFetchPodcast = { id ->
+                if (id == "p2" && p2FetchFails) throw ApiException.NetworkError(IOException("offline"))
+                if (id == "p1") p1 else p2
+            },
+            onUpdatePlaybackPosition = { id, seconds ->
+                recordCall("record:$id:$seconds")
+                if (id == "p1") p1 else p2
+            },
+        )
         val player = FakePlayerController()
-        val coordinator = newCoordinator(apiClient, player)
+        lateinit var store: FakePositionStore
+        val coordinator: PlaybackCoordinator = scope.newCoordinator(apiClient, player, onWiring = { store = it.store })
 
-        coordinator.playNow(p1)
-        coordinator.playNext(p2)
+        init {
+            player.onStop = { recordCall("stop") }
+        }
 
-        coordinator.removeFromQueue(p1.id)
+        private fun recordCall(call: String) {
+            val queue = coordinator.queue.value
+            events += CallWithQueue(call, queue.items.map { it.id }, queue.current?.id)
+        }
+    }
 
-        assertEquals(listOf(p2), coordinator.queue.value.items)
-        assertEquals(p2, coordinator.queue.value.current)
-        assertEquals(p1.id, coordinator.nowPlaying.value?.episodeId)
-        assertEquals(0, player.stopCallCount)
+    /** 操作の前の呼出の件数。 */
+    private data class CallCounts(val stop: Int, val position: Int, val prepare: Int, val play: Int, val fetch: Int, val completed: Int)
 
-        coordinator.stopForSubjectLeave()
+    private fun RemovalScene.counts() = CallCounts(
+        stop = player.stopCallCount,
+        position = apiClient.updatePlaybackPositionCalls.size,
+        prepare = player.prepareCalls.size,
+        play = player.playCallCount,
+        fetch = apiClient.fetchPodcastCalls.size,
+        completed = apiClient.markCompletedCalls.size,
+    )
+
+    /** Given の呼出が混ざらないように、件数を取り直して呼出の列を空にする。 */
+    private fun TestScope.snapshotBeforeOperation(scene: RemovalScene): CallCounts {
+        runCurrent()
+        scene.events.clear()
+        return scene.counts()
+    }
+
+    private suspend fun TestScope.startP1(scene: RemovalScene, upNext: Boolean = true) {
+        scene.coordinator.playNow(scene.p1)
+        emitPlaying(scene.player)
+        if (upNext) scene.coordinator.addToQueue(scene.p2)
+        assertEquals("p1", (scene.coordinator.session.value as Active).episode.id)
+    }
+
+    private fun TestScope.pauseAt30(scene: RemovalScene) {
+        scene.player.setPosition(30.0)
+        emit(scene.player, PlaybackState.Paused(30.0, 300.0))
+    }
+
+    private suspend fun TestScope.remove(scene: RemovalScene, episodeId: String) {
+        scene.coordinator.removeFromQueue(episodeId)
+        runCurrent()
+    }
+
+    /** `[p1, p2]` の現在の p1 を、[seconds] の位置を送ってから除き、停止して p2 を始めないことを確かめる。 */
+    private fun assertP1RemovedAndStopped(scene: RemovalScene, before: CallCounts, seconds: Double) {
+        assertEquals(
+            listOf(
+                CallWithQueue("record:p1:$seconds", listOf("p1", "p2"), "p1"),
+                CallWithQueue("stop", listOf("p2"), "p2"),
+            ),
+            scene.events,
+        )
+        assertEquals(listOf("p1" to seconds), scene.apiClient.updatePlaybackPositionCalls.drop(before.position))
+        assertEquals(listOf(scene.p2), scene.coordinator.queue.value.items)
+        assertEquals(scene.p2, scene.coordinator.queue.value.current)
+        assertEquals(NothingPlaying, scene.coordinator.session.value)
+        assertNull(scene.coordinator.nowPlaying.value)
+        assertEquals(before.stop + 1, scene.player.stopCallCount)
+        assertEquals(before.prepare, scene.player.prepareCalls.size)
+        assertEquals(before.play, scene.player.playCallCount)
+        assertEquals(before.fetch, scene.apiClient.fetchPodcastCalls.size)
+        assertEquals(before.completed, scene.apiClient.markCompletedCalls.size)
+        assertSharedInv01(scene.coordinator)
+    }
+
+    private fun TestScope.assertNoPeriodicPositionSend(scene: RemovalScene) {
+        val sent = scene.apiClient.updatePlaybackPositionCalls.size
+        advanceTimeBy(30_000)
+        runCurrent()
+        assertEquals("停止の後も位置を送っている", sent, scene.apiClient.updatePlaybackPositionCalls.size)
+    }
+
+    @Test
+    fun `shared-session-18 removeFromQueueで現在再生中のidを渡すと位置を記録しキューから除いて停止する`() = runTest {
+        // 現在の id を除くときは、位置の記録 → キューから除く → 停止の順に行い、次の要素は始めない。
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            scene.player.setPosition(42.0)
+            val before = snapshotBeforeOperation(scene)
+
+            remove(scene, "p1")
+
+            assertP1RemovedAndStopped(scene, before, seconds = 42.0)
+            assertNoPeriodicPositionSend(scene)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 一時停止中に現在のidを渡すと位置を記録しキューから除いて停止する`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            pauseAt30(scene)
+            val before = snapshotBeforeOperation(scene)
+
+            remove(scene, "p1")
+
+            assertP1RemovedAndStopped(scene, before, seconds = 30.0)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 再開の確認が出ている一時停止中に現在のidを渡すと確認が消えて停止する`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            pauseAt30(scene)
+            // 配線の時計（2026-11-16T00:00:00Z 固定）より新しい時刻にする。
+            scene.store.seed(PositionRecord("u1", "p1", 90.0, Instant.parse("2026-11-16T00:00:10Z"), unsent = false))
+            scene.coordinator.togglePlayPause()
+            assertNotNull("確認が出ていない", scene.coordinator.resumePrompt.value)
+            val before = snapshotBeforeOperation(scene)
+
+            remove(scene, "p1")
+
+            assertNull(scene.coordinator.resumePrompt.value)
+            assertP1RemovedAndStopped(scene, before, seconds = 30.0)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 待機列が空で現在のidを渡すとキューが空になり停止する`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene, upNext = false)
+            val before = snapshotBeforeOperation(scene)
+
+            remove(scene, "p1")
+
+            assertTrue(scene.coordinator.queue.value.items.isEmpty())
+            assertNull(scene.coordinator.queue.value.current)
+            assertEquals(NothingPlaying, scene.coordinator.session.value)
+            assertEquals(before.stop + 1, scene.player.stopCallCount)
+            assertEquals(before.position + 1, scene.apiClient.updatePlaybackPositionCalls.size)
+            assertSharedInv01(scene.coordinator)
+            assertNoPeriodicPositionSend(scene)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 Erroredで現在のidを渡すと位置を記録せずキューから除いて停止する`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            scene.p2FetchFails = true
+            emit(scene.player, PlaybackState.Ended(300.0))
+            scene.p2FetchFails = false
+            assertEquals(erroredIdOnly("p2", SessionErrorReason.FetchFailed), scene.coordinator.session.value)
+            assertEquals("p2", scene.coordinator.queue.value.current?.id)
+            val before = snapshotBeforeOperation(scene)
+
+            remove(scene, "p2")
+
+            assertEquals(listOf(scene.p1), scene.coordinator.queue.value.items)
+            assertEquals(scene.p1, scene.coordinator.queue.value.current)
+            assertEquals(NothingPlaying, scene.coordinator.session.value)
+            assertEquals(before.position, scene.apiClient.updatePlaybackPositionCalls.size)
+            assertEquals(before.prepare, scene.player.prepareCalls.size)
+            assertEquals(before.play, scene.player.playCallCount)
+            assertEquals(before.fetch, scene.apiClient.fetchPodcastCalls.size)
+            assertEquals(before.stop + 1, scene.player.stopCallCount)
+            assertSharedInv01(scene.coordinator)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 停止の後は現在のidやキューに無いidを渡しても再生に触れない`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            remove(scene, "p1")
+            assertEquals(NothingPlaying, scene.coordinator.session.value)
+            val before = snapshotBeforeOperation(scene)
+
+            // 除いたばかりの id をもう一度渡す。
+            remove(scene, "p1")
+            assertEquals(listOf(scene.p2), scene.coordinator.queue.value.items)
+            assertEquals(scene.p2, scene.coordinator.queue.value.current)
+            assertEquals(before, scene.counts())
+            assertEquals(NothingPlaying, scene.coordinator.session.value)
+
+            remove(scene, "p2")
+            assertTrue(scene.coordinator.queue.value.items.isEmpty())
+            assertEquals(before, scene.counts())
+            assertEquals(NothingPlaying, scene.coordinator.session.value)
+
+            remove(scene, "missing")
+            assertTrue(scene.coordinator.queue.value.items.isEmpty())
+            assertEquals(before, scene.counts())
+            assertEquals(NothingPlaying, scene.coordinator.session.value)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 現在のidを除いて停止した後に次の要素をplayNowすると通常どおり始まる`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            remove(scene, "p1")
+            val before = snapshotBeforeOperation(scene)
+
+            scene.coordinator.playNow(scene.p2)
+            // player の状態は停止の後も Playing のままで、同じ値は届かないので Loading を挟む。
+            emit(scene.player, PlaybackState.Loading)
+            emitPlaying(scene.player)
+
+            assertEquals("p2", (scene.coordinator.session.value as Active).episode.id)
+            assertEquals(scene.p2, scene.coordinator.queue.value.current)
+            assertEquals(before.prepare + 1, scene.player.prepareCalls.size)
+            assertEquals(before.play + 1, scene.player.playCallCount)
+            assertEquals("p2", scene.coordinator.nowPlaying.value?.episodeId)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 再生中にキューに無いidを渡しても再生に触れない`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            val before = snapshotBeforeOperation(scene)
+            val queueBefore = scene.coordinator.queue.value
+
+            remove(scene, "missing")
+
+            assertEquals(queueBefore, scene.coordinator.queue.value)
+            assertEquals("p1", (scene.coordinator.session.value as? Active)?.episode?.id)
+            assertEquals(before.stop, scene.player.stopCallCount)
+            assertEquals(before.position, scene.apiClient.updatePlaybackPositionCalls.size)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
     }
 
     @Test
@@ -1999,7 +2252,7 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun `shared-session-04 moveUpNextと待機列のremoveFromQueueの後もsessionとキューの現在位置が一致する`() = runTest {
-        // removeFromQueue で現在の id を渡す経路は、既存の挙動（キューだけ更新）を保つため対象外。
+        // 現在の id を渡す経路は、shared-session-18 を名前に持つテストが受け持つ。
         val (pA, pB, pC) = listOf("pA", "pB", "pC").map { podcast(id = it) }
         val coordinator = newCoordinator(queueApiClient(pA, pB, pC), FakePlayerController())
         coordinator.playNow(pA)
@@ -3176,7 +3429,12 @@ class PlaybackCoordinatorTest {
     // --- 公開操作の直後の不変条件（shared-session-04） ---
 
     // WHY 表で持つ: 公開操作が増えたときに観測の漏れを検出するため。
-    // removeFromQueue は待機列の id だけを渡す（現在の id を渡す場合の扱いは未決定）。
+    // removeFromQueue は待機列の id だけを渡す。現在の id を渡した後の shared-session-04 は、次のテストが確かめる（android-dec-154）。
+    // - shared-session-18 removeFromQueueで現在再生中のidを渡すと位置を記録しキューから除いて停止する
+    // - shared-session-18 一時停止中に現在のidを渡すと位置を記録しキューから除いて停止する
+    // - shared-session-18 再開の確認が出ている一時停止中に現在のidを渡すと確認が消えて停止する
+    // - shared-session-18 待機列が空で現在のidを渡すとキューが空になり停止する
+    // - shared-session-18 Erroredで現在のidを渡すと位置を記録せずキューから除いて停止する
     private val publicOperations: Map<String, suspend (PlaybackCoordinator) -> Unit> = mapOf(
         "playNow" to { it.playNow(podcast(id = "pD")) },
         "playNext" to { it.playNext(podcast(id = "pD")) },

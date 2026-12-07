@@ -58,6 +58,9 @@ class FakePlayerController : PlayerController {
     var stopCallCount = 0
         private set
 
+    /** stop の冒頭で呼ぶ口。呼出の時点の状態（キューなど）を観測するために使う。 */
+    var onStop: () -> Unit = {}
+
     /** release が呼ばれた回数。 */
     var releaseCallCount = 0
         private set
@@ -97,6 +100,7 @@ class FakePlayerController : PlayerController {
     }
 
     override fun stop() {
+        onStop()
         stopCallCount++
         _positionSeconds.value = 0.0
         _durationSeconds.value = null
