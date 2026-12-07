@@ -1,5 +1,6 @@
 package com.rioikeda.newslisten.network
 
+import com.rioikeda.newslisten.podcast.app.PodcastApi
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -531,5 +532,98 @@ class NoThrowingDefaultStructureTest {
         assertFalse("2 か所", recordPositionViolations("$ok\nprivate fun other() {\n    positionCommands.record(a, b, c)\n}").isEmpty())
         assertFalse("0 か所", recordPositionViolations("private suspend fun recordPosition() {}").isEmpty())
         assertFalse("別の関数の中", recordPositionViolations("private fun other() {\n    positionCommands.record(a, b, c)\n}").isEmpty())
+    }
+
+    /** [open] の位置の括弧に対応する閉じ括弧の位置。対応が取れなければ -1。 */
+    private fun closingIndexOf(text: String, open: Int): Int {
+        var depth = 0
+        for (i in open until text.length) {
+            when (text[i]) {
+                '(', '{' -> depth++
+                ')', '}' -> if (--depth == 0) return i
+            }
+        }
+        return -1
+    }
+
+    private fun declaredFunNames(interfaceSource: String): Set<String> {
+        val code = interfaceSource.withoutCommentLines()
+        val start = code.indexOf("interface ApiClient")
+        if (start < 0) return emptySet()
+        return Regex("""\bfun\s+(\w+)\s*\(""").findAll(code.substring(start)).map { it.groupValues[1] }.toSet()
+    }
+
+    /**
+     * `interface ApiClient` の宣言に既定の実装（`{` の本体・`=` の式本体）があるか、
+     * [implementationSource] が `override` していないメソッドがあれば、違反の説明を返す。
+     * 引数の既定値は引数リストの中なので数えない。
+     */
+    private fun apiClientDeclarationViolations(interfaceSource: String, implementationSource: String): List<String> {
+        val names = declaredFunNames(interfaceSource)
+        if (names.isEmpty()) return listOf("interface ApiClient の fun が 1 件も読めない")
+        val overridden = Regex("""\boverride\s+(?:suspend\s+)?fun\s+(\w+)\s*\(""")
+            .findAll(implementationSource.withoutCommentLines()).map { it.groupValues[1] }.toSet()
+        val violations = (names - overridden).map { "$it を override していない" }.toMutableList()
+
+        val code = interfaceSource.withoutCommentLines()
+        val body = code.substring(code.indexOf("interface ApiClient"))
+        for (match in Regex("""\bfun\s+(\w+)\s*\(""").findAll(body)) {
+            val close = closingIndexOf(body, match.range.last)
+            if (close < 0) {
+                violations += "${match.groupValues[1]} の引数リストが閉じていない"
+                continue
+            }
+            // 次の宣言（または interface の終わり）までの、引数リストの後ろ。戻り値の型には `{` も `=` も現れない。
+            val rest = body.substring(close + 1).substringBefore("fun ").substringBefore("\n}")
+            if (rest.contains('{') || rest.contains('=')) violations += "${match.groupValues[1]} に既定の実装がある"
+        }
+        return violations
+    }
+
+    @Test
+    fun `android-contract-18 OkHttpApiClientはApiClientの全メソッドを自分で宣言しApiClientに既定の実装が無い`() {
+        val root = resolveMainSourceRoot()
+        val api = File(root, "network/ApiClient.kt").readText()
+        val implementation = File(root, "network/OkHttpApiClient.kt").readText()
+
+        assertTrue("ApiClient の fun が 1 件も読めない（vacuous pass ガード）", declaredFunNames(api).isNotEmpty())
+        val violations = apiClientDeclarationViolations(api, implementation)
+        assertTrue("ApiClient の宣言と実装がずれている: $violations", violations.isEmpty())
+    }
+
+    @Test
+    fun `android-contract-18 宣言の検査は正しい形を通しoverrideの欠落と既定の実装を落とす`() {
+        val api = """
+            interface ApiClient {
+                suspend fun first(id: String, platform: String = "android")
+                suspend fun second(): Result
+            }
+        """.trimIndent()
+        val implementation = """
+            class Impl : ApiClient {
+                override suspend fun first(id: String, platform: String) {}
+                override suspend fun second(): Result = Result()
+            }
+        """.trimIndent()
+        assertEquals(emptyList<String>(), apiClientDeclarationViolations(api, implementation))
+
+        val missing = implementation.replace("override suspend fun second", "suspend fun other")
+        assertEquals(listOf("second を override していない"), apiClientDeclarationViolations(api, missing))
+
+        val blockBody = api.replace("suspend fun second(): Result", "suspend fun second(): Result { return Result() }")
+        assertEquals(listOf("second に既定の実装がある"), apiClientDeclarationViolations(blockBody, implementation))
+
+        val expressionBody = api.replace("suspend fun second(): Result", "suspend fun second(): Result = Result()")
+        assertEquals(listOf("second に既定の実装がある"), apiClientDeclarationViolations(expressionBody, implementation))
+    }
+
+    @Test
+    fun `android-contract-18 語彙とクイズの3操作はApiClientにありPodcastApiに無い`() {
+        val operations = listOf("saveVocabulary", "fetchVocabulary", "submitQuizAnswers")
+        val apiClientNames = ApiClient::class.java.methods.map { it.name }.toSet()
+        val podcastApiNames = PodcastApi::class.java.methods.map { it.name }.toSet()
+
+        assertEquals("ApiClient に無い操作がある", emptyList<String>(), operations.filterNot { it in apiClientNames })
+        assertEquals("PodcastApi に置かれた操作がある", emptyList<String>(), operations.filter { it in podcastApiNames })
     }
 }

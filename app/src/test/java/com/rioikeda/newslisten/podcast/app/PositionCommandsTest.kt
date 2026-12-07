@@ -11,6 +11,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -89,6 +90,21 @@ class PositionCommandsTest {
 
         assertEquals(listOf("p1" to 12.5), api.updatePlaybackPositionCalls)
         assertFalse(store.recordOf("u1", "p1")!!.unsent)
+    }
+
+    @Test
+    fun `shared-sync-03 主体の確定での再送は元の記録時刻のまま送り今の時刻で付け直さない`() = runTest {
+        val api = okApi()
+        val commands = commandsFor(api)
+        store.seed(unsentRecord("u1", "p1", 12.5, t1))
+        clock.now = t2 // 記録の時刻と今の時刻をずらさないと、付け直しを見分けられない
+        assertTrue("Given: 送信 0", api.updatePlaybackPositionCalls.isEmpty())
+
+        commands.onSubjectResolved("u1")
+        advanceUntilIdle()
+
+        assertEquals(listOf(t1), api.updatePlaybackPositionRecordedAts)
+        assertEquals(PositionRecord("u1", "p1", 12.5, t1, unsent = false), store.recordOf("u1", "p1"))
     }
 
     @Test
@@ -179,6 +195,33 @@ class PositionCommandsTest {
     }
 
     @Test
+    fun `shared-sync-05 401・403・429・500・decode失敗の後は時間を進めても送信を再試行しない`() = runTest {
+        val failures = listOf<ApiException>(
+            ApiException.Unauthorized(),
+            ApiException.HttpError(403),
+            ApiException.RateLimited(null),
+            ApiException.ServerError(500),
+            ApiException.DecodingError(RuntimeException("x")),
+        )
+        for (failure in failures) {
+            val name = failure::class.simpleName
+            val caseStore = FakePositionStore()
+            val api = FakePodcastApi(onUpdatePlaybackPosition = { _, _ -> throw failure })
+            val commands = commandsFor(api, caseStore)
+
+            commands.record("u1", "p1", 12.5)
+            runCurrent()
+            assertEquals("$name: 記録の直後の送信は 1 回", 1, api.updatePlaybackPositionCalls.size)
+
+            advanceTimeBy(24 * 60 * 60 * 1000L)
+            runCurrent()
+
+            assertEquals("$name: 時間の経過では送り直さない", 1, api.updatePlaybackPositionCalls.size)
+            assertTrue("$name: 未送信のまま残る", caseStore.recordOf("u1", "p1")!!.unsent)
+        }
+    }
+
+    @Test
     fun `android-possync-13 保存の失敗でも送信を試みて例外を投げない`() = runTest {
         val api = okApi()
         val commands = commandsFor(api)
@@ -231,6 +274,25 @@ class PositionCommandsTest {
         assertEquals("同じ", PositionRecord("u1", "p1", 10.0, t1, unsent = false), respond("2026-11-16T01:02:03.456Z"))
         assertEquals("古い", PositionRecord("u1", "p1", 10.0, t1, unsent = false), respond("2026-11-16T01:02:02.456Z"))
         assertEquals("時刻なし", PositionRecord("u1", "p1", 10.0, t1, unsent = false), respond(null))
+    }
+
+    @Test
+    fun `shared-sync-07 一覧の取得の後の取り込みでサーバーの時刻が新しいepisodeの記録を置き換え古いepisodeは変えない`() = runTest {
+        val commands = commandsFor(okApi())
+        val newerThanServer = PositionRecord("u1", "p2", 50.0, t2, unsent = false)
+        store.seed(unsentRecord("u1", "p1", 40.0, t1))
+        store.seed(newerThanServer)
+
+        commands.adoptEpisodes(
+            "u1",
+            listOf(
+                positionEpisode("p1", 90.0, "2026-11-16T01:02:04.456Z"),
+                positionEpisode("p2", 70.0, "2026-11-16T01:02:03.456Z"),
+            ),
+        )
+
+        assertEquals(PositionRecord("u1", "p1", 90.0, t2, unsent = false), store.recordOf("u1", "p1"))
+        assertEquals(newerThanServer, store.recordOf("u1", "p2"))
     }
 
     @Test
