@@ -851,11 +851,13 @@ class PlaybackCoordinatorTest {
         val p2 = podcast(id = "p2")
         val events = mutableListOf<CallWithQueue>()
         var p2FetchFails = false
+        var p2FetchGate: CompletableDeferred<Unit>? = null
 
         /** 次の 1 回の位置の送信だけを止める。後続の送信は止めない。 */
         var nextPositionSendGate: CompletableDeferred<Unit>? = null
         val apiClient = FakePodcastApiClient(
             onFetchPodcast = { id ->
+                if (id == "p2") p2FetchGate?.await()
                 if (id == "p2" && p2FetchFails) throw ApiException.NetworkError(IOException("offline"))
                 if (id == "p1") p1 else p2
             },
@@ -1161,6 +1163,64 @@ class PlaybackCoordinatorTest {
             advanceTimeBy(15_000)
             runCurrent()
             assertEquals(p1Sends + ("p2" to 7.0), scene.apiClient.updatePlaybackPositionCalls.drop(before.position))
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    /** `[p1, ...]` の現在の p1 を、位置を送らずに除いて停止し、何も始めないことを確かめる。 */
+    private suspend fun TestScope.assertRemovesP1WithoutPositionSend(scene: RemovalScene, remaining: List<Episode>) {
+        val before = snapshotBeforeOperation(scene)
+
+        remove(scene, "p1")
+
+        assertEquals(remaining, scene.coordinator.queue.value.items)
+        assertEquals(remaining.firstOrNull(), scene.coordinator.queue.value.current)
+        assertEquals(NothingPlaying, scene.coordinator.session.value)
+        assertNull(scene.coordinator.nowPlaying.value)
+        assertEquals(before.copy(stop = before.stop + 1), scene.counts())
+        assertSharedInv01(scene.coordinator)
+    }
+
+    @Test
+    fun `shared-session-18 Startingで現在のidを渡すと位置を送らずに停止する`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            scene.coordinator.playNow(scene.p1)
+            scene.coordinator.addToQueue(scene.p2)
+            assertEquals(starting(scene.p1), scene.coordinator.session.value)
+
+            assertRemovesP1WithoutPositionSend(scene, remaining = listOf(scene.p2))
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 Completedで現在のidを渡すと位置を送らずに停止する`() = runTest {
+        // Completed が残るのは、自動の前進が次の取得を待つ間だけ。取得を再開した後の振る舞いは扱わない（stock item-46）。
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            scene.p2FetchGate = CompletableDeferred()
+            emit(scene.player, PlaybackState.Ended(300.0))
+            assertEquals(Completed(playable(scene.p1)), scene.coordinator.session.value)
+
+            assertRemovesP1WithoutPositionSend(scene, remaining = listOf(scene.p2))
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 Stoppedで現在のidを渡すと位置を送らずに停止する`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene, upNext = false)
+            emit(scene.player, PlaybackState.Ended(300.0))
+            assertEquals(Stopped(playable(scene.p1)), scene.coordinator.session.value)
+
+            assertRemovesP1WithoutPositionSend(scene, remaining = emptyList())
         } finally {
             scene.coordinator.stopForSubjectLeave()
         }
