@@ -851,6 +851,9 @@ class PlaybackCoordinatorTest {
         val p2 = podcast(id = "p2")
         val events = mutableListOf<CallWithQueue>()
         var p2FetchFails = false
+
+        /** 次の 1 回の位置の送信だけを止める。後続の送信は止めない。 */
+        var nextPositionSendGate: CompletableDeferred<Unit>? = null
         val apiClient = FakePodcastApiClient(
             onFetchPodcast = { id ->
                 if (id == "p2" && p2FetchFails) throw ApiException.NetworkError(IOException("offline"))
@@ -858,6 +861,9 @@ class PlaybackCoordinatorTest {
             },
             onUpdatePlaybackPosition = { id, seconds ->
                 recordCall("record:$id:$seconds")
+                val gate = nextPositionSendGate
+                nextPositionSendGate = null
+                gate?.await()
                 if (id == "p1") p1 else p2
             },
         )
@@ -1111,6 +1117,50 @@ class PlaybackCoordinatorTest {
             assertEquals("p1", (scene.coordinator.session.value as? Active)?.episode?.id)
             assertEquals(before.stop, scene.player.stopCallCount)
             assertEquals(before.position, scene.apiClient.updatePlaybackPositionCalls.size)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-18 現在のidの位置の送信を待つ間に始まった再生は送信の後で止めない`() = runTest {
+        val scene = RemovalScene(this)
+        try {
+            startP1(scene)
+            scene.player.setPosition(42.0)
+            val before = snapshotBeforeOperation(scene)
+            val gate = CompletableDeferred<Unit>()
+            scene.nextPositionSendGate = gate
+            val removal = launch { scene.coordinator.removeFromQueue("p1") }
+            runCurrent()
+            assertFalse("位置の送信で止まっていない", removal.isCompleted)
+
+            scene.coordinator.playNow(scene.p2)
+            emit(scene.player, PlaybackState.Loading)
+            emitPlaying(scene.player)
+            assertEquals("p2", (scene.coordinator.session.value as Active).episode.id)
+            assertFalse("切り替えの確定より先に削除が終わっている", removal.isCompleted)
+            val atSwitch = scene.counts()
+            // removeFromQueue と切り替えの後始末が、同じ位置を 1 回ずつ送る。
+            val p1Sends = listOf("p1" to 42.0, "p1" to 42.0)
+            assertEquals(p1Sends, scene.apiClient.updatePlaybackPositionCalls.drop(before.position))
+
+            gate.complete(Unit)
+            runCurrent()
+
+            assertTrue(removal.isCompleted)
+            assertEquals("p2", (scene.coordinator.session.value as? Active)?.episode?.id)
+            assertEquals("p2", scene.coordinator.nowPlaying.value?.episodeId)
+            assertEquals(atSwitch, scene.counts())
+            assertEquals(listOf(scene.p2), scene.coordinator.queue.value.items)
+            assertEquals(scene.p2, scene.coordinator.queue.value.current)
+            assertSharedInv01(scene.coordinator)
+
+            // p2 の位置同期のタイマーが残っていれば、15 秒後に p2 の位置だけが送られる。
+            scene.player.setPosition(7.0)
+            advanceTimeBy(15_000)
+            runCurrent()
+            assertEquals(p1Sends + ("p2" to 7.0), scene.apiClient.updatePlaybackPositionCalls.drop(before.position))
         } finally {
             scene.coordinator.stopForSubjectLeave()
         }
