@@ -41,6 +41,15 @@ class PositionRulesTest {
     }
 
     @Test
+    fun `shared-resume-08 shared-resume-09 shared-resume-10 shared-resume-11 shared-resume-12 正本の値（端末50・サーバー120）で再開位置を選ぶ`() {
+        assertEquals("shared-resume-08", 50.0, PositionRules.resumeSeconds(device(50.0, t2), ServerPosition(120.0, t1)), 0.0)
+        assertEquals("shared-resume-09", 120.0, PositionRules.resumeSeconds(device(50.0, t1), ServerPosition(120.0, t2)), 0.0)
+        assertEquals("shared-resume-10", 50.0, PositionRules.resumeSeconds(device(50.0, t1), ServerPosition(120.0, null)), 0.0)
+        assertEquals("shared-resume-11", 50.0, PositionRules.resumeSeconds(device(50.0, t1), ServerPosition(120.0, t1)), 0.0)
+        assertEquals("shared-resume-12", 120.0, PositionRules.resumeSeconds(null, ServerPosition(120.0, t1)), 0.0)
+    }
+
+    @Test
     fun `android-possync-22 shared-resume-08 isNewerはnullを最古とし同じ時刻は新しくない`() {
         assertFalse("candidate が null", PositionRules.isNewer(null, t1))
         assertFalse("両方 null", PositionRules.isNewer(null, null))
