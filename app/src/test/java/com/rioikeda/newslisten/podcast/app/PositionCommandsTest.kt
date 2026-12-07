@@ -92,6 +92,21 @@ class PositionCommandsTest {
     }
 
     @Test
+    fun `shared-sync-03 主体の確定での再送は元の記録時刻のまま送り今の時刻で付け直さない`() = runTest {
+        val api = okApi()
+        val commands = commandsFor(api)
+        store.seed(unsentRecord("u1", "p1", 12.5, t1))
+        clock.now = t2 // 記録の時刻と今の時刻をずらさないと、付け直しを見分けられない
+        assertTrue("Given: 送信 0", api.updatePlaybackPositionCalls.isEmpty())
+
+        commands.onSubjectResolved("u1")
+        advanceUntilIdle()
+
+        assertEquals(listOf(t1), api.updatePlaybackPositionRecordedAts)
+        assertEquals(PositionRecord("u1", "p1", 12.5, t1, unsent = false), store.recordOf("u1", "p1"))
+    }
+
+    @Test
     fun `android-possync-10 shared-sync-03 次の記録の送信で未送信を一緒に再送する`() = runTest {
         val api = okApi()
         val commands = commandsFor(api)
