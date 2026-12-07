@@ -633,16 +633,19 @@ class PlaybackCoordinator(
      * 再生しない。待機列の id・キューに無い id・何も再生していないときはキューから除くだけ。
      *
      * WHY 記録を除く前に置く: 止める時点の位置を、その episode がまだ現在のうちに送る。
+     * WHY 停止の判定を送信の後に読み直す: 送信は [playMutex] の外の中断点で、待つ間に別の episode の再生が確定しうる。
+     * 送信の前の判定を使うと、始まったばかりの再生を止める。
      * WHY [settlePlayback] を使わない: 記録と停止が一体で、キューから除く手順を間に挟めない。
      * WHY suspend + withContext(dispatcher): [moveUp] と同じくロストアップデート防止のため
      * 他のキュー変更操作と同じ直列化規律に揃える。
      */
     override suspend fun removeFromQueue(episodeId: String): Unit = withContext(dispatcher) {
+        fun targetsPlayback() = _session.value !is PlaybackSession.NothingPlaying && _queue.value.current?.id == episodeId
         val current = _session.value
-        val stops = current !is PlaybackSession.NothingPlaying && _queue.value.current?.id == episodeId
-        if (stops && current is PlaybackSession.Active) {
+        if (current is PlaybackSession.Active && targetsPlayback()) {
             recordPosition(sessionSubject, current.episode.id, playerController.positionSeconds.value)
         }
+        val stops = targetsPlayback()
         _queue.value = _queue.value.remove(episodeId)
         if (stops) {
             stopPositionSync()
