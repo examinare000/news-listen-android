@@ -383,6 +383,21 @@ class PlaybackCoordinatorPositionTest {
         coordinator.stopForSubjectLeave()
     }
 
+    @Test
+    fun `shared-sync-07 開始前の再取得の値の時刻が新しければ端末の記録を置き換える`() = runTest {
+        // 一覧の値は時刻を持たないので、置き換わるのは取り直した値を取り込んだときだけ。
+        val apiClient = apiFor(listOf(ep("p1", hint = 90.0, at = isoNew)))
+        val coordinator = wire(apiClient, FakePlayerController()).coordinator
+        store.seed(PositionRecord("u1", "p1", 40.0, tOld, unsent = true))
+
+        coordinator.playNow(ep("p1"))
+
+        assertEquals("Given: 開始前の再取得を通った", listOf("p1"), apiClient.fetchPodcastCalls)
+        assertEquals(PositionRecord("u1", "p1", 90.0, tNew, unsent = false), store.recordOf("u1", "p1"))
+
+        coordinator.stopForSubjectLeave()
+    }
+
     // --- 再開位置の候補 ---
 
     @Test

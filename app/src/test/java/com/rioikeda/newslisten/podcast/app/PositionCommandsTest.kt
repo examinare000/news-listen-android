@@ -277,6 +277,25 @@ class PositionCommandsTest {
     }
 
     @Test
+    fun `shared-sync-07 一覧の取得の後の取り込みでサーバーの時刻が新しいepisodeの記録を置き換え古いepisodeは変えない`() = runTest {
+        val commands = commandsFor(okApi())
+        val newerThanServer = PositionRecord("u1", "p2", 50.0, t2, unsent = false)
+        store.seed(unsentRecord("u1", "p1", 40.0, t1))
+        store.seed(newerThanServer)
+
+        commands.adoptEpisodes(
+            "u1",
+            listOf(
+                positionEpisode("p1", 90.0, "2026-11-16T01:02:04.456Z"),
+                positionEpisode("p2", 70.0, "2026-11-16T01:02:03.456Z"),
+            ),
+        )
+
+        assertEquals(PositionRecord("u1", "p1", 90.0, t2, unsent = false), store.recordOf("u1", "p1"))
+        assertEquals(newerThanServer, store.recordOf("u1", "p2"))
+    }
+
+    @Test
     fun `android-possync-27 shared-leave-11 離脱の手順は未送信を含め送らずに消す`() = runTest {
         val api = okApi()
         val commands = commandsFor(api)
