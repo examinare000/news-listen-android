@@ -167,6 +167,27 @@ class AuthViewModelTest {
     }
 
     @Test
+    fun `shared-leave-05 解決済みの未認証からのloginが401を受けても未認証のままで後始末を起動しない`() = runTest {
+        val sessionStore = InMemorySessionStore(initialToken = null)
+        var subjectLeaveCount = 0
+        val viewModel = newViewModel(
+            apiClient = FakeApiClient(onLogin = { _, _ -> throw ApiException.Unauthorized() }),
+            sessionStore = sessionStore,
+            onSubjectLeave = { subjectLeaveCount++ },
+        )
+        viewModel.refreshAuth()
+        advanceUntilIdle()
+        assertEquals(AuthState.Unauthenticated, viewModel.authState.value)
+
+        viewModel.login("u", "wrong-password")
+        advanceUntilIdle()
+
+        assertEquals(AuthState.Unauthenticated, viewModel.authState.value)
+        assertEquals(0, subjectLeaveCount)
+        assertNull(sessionStore.load())
+    }
+
+    @Test
     fun http403_loginがHttpError403を受けたら汎用文言を表示する() = runTest {
         // verifies: android-contract-23（401 以外の HttpError は専用文言にならない）
         val viewModel = newViewModel(
