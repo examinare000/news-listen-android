@@ -558,6 +558,19 @@ class PlaybackCoordinatorResumePromptTest {
         s.coordinator.stopForSubjectLeave()
     }
 
+    // --- 選んだ位置からの再生 ---
+
+    @Test
+    fun `shared-sync-12 別の端末の位置を選ぶとseekの次にplayを呼ぶ`() = runTest {
+        val s = givenPausedWithOtherDeviceRecord()
+        s.showPrompt()
+        val before = s.player.seekAndPlayCalls.size
+
+        s.coordinator.choosePosition(ResumeChoice.OtherDevice)
+
+        assertEquals(listOf("seekTo", "play"), s.player.seekAndPlayCalls.drop(before))
+    }
+
     // --- 印の単調さ ---
 
     @Test

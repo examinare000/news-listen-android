@@ -121,6 +121,27 @@ class EpisodeDecoderTest {
     }
 
     @Test
+    fun `shared-sync-09 記録時刻の小数0から9桁を全部読みミリ秒に切り捨てる`() {
+        val cases = listOf(
+            "2026-11-16T01:02:03Z" to "2026-11-16T01:02:03Z",
+            "2026-11-16T01:02:03.4Z" to "2026-11-16T01:02:03.400Z",
+            "2026-11-16T01:02:03.45Z" to "2026-11-16T01:02:03.450Z",
+            "2026-11-16T01:02:03.456Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.4567Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.45678Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.456789Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.4567891Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.45678912Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.456789123Z" to "2026-11-16T01:02:03.456Z",
+        )
+        for ((raw, want) in cases) {
+            val episode = EpisodeDecoder.decode(dto().copy(playbackPositionRecordedAt = raw))
+
+            assertEquals("playback_position_recorded_at=$raw", java.time.Instant.parse(want), episode.resumeRecordedAt)
+        }
+    }
+
+    @Test
     fun `android-possync-62 shared-sync-09 playback_position_recorded_atが欠落したDTOのresumeRecordedAtはnull`() {
         assertNull(EpisodeDecoder.decode(dto()).resumeRecordedAt)
     }

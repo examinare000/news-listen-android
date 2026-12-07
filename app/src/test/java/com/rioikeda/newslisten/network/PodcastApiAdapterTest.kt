@@ -149,6 +149,30 @@ class PodcastApiAdapterTest {
     }
 
     @Test
+    fun `shared-sync-09 応答の記録時刻の小数0から9桁を全部読みミリ秒に切り捨てる`() = runTest {
+        val sent = Instant.parse("2026-11-16T01:02:03.456Z")
+        val cases = listOf(
+            "2026-11-16T01:02:03Z" to "2026-11-16T01:02:03Z",
+            "2026-11-16T01:02:03.4Z" to "2026-11-16T01:02:03.400Z",
+            "2026-11-16T01:02:03.45Z" to "2026-11-16T01:02:03.450Z",
+            "2026-11-16T01:02:03.456Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.4567Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.45678Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.456789Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.4567891Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.45678912Z" to "2026-11-16T01:02:03.456Z",
+            "2026-11-16T01:02:03.456789123Z" to "2026-11-16T01:02:03.456Z",
+        )
+        for ((raw, want) in cases) {
+            client.updateResponse = dto("p1", playbackPositionSeconds = 1.0, playbackPositionRecordedAt = raw)
+
+            val server = adapter.updatePlaybackPosition("p1", 1.0, sent)
+
+            assertEquals("recorded_at=$raw", Instant.parse(want), server.recordedAt)
+        }
+    }
+
+    @Test
     fun `markCompletedは同じidでApiClientを1回呼ぶ`() = runTest {
         // verifies: CI-A4 / T-A4
         adapter.markCompleted("p1")

@@ -141,6 +141,81 @@ class PlaybackSessionTest {
         assertEquals(Starting(a, 10.0, 1.0), starting)
     }
 
+    // ---- 状態の集合と、状態 × 遷移の全組合せ ----
+
+    // WHY else を置かない: 状態が増えたときに、このテストのコンパイルを落とすため。
+    private fun stateName(session: PlaybackSession): String = when (session) {
+        is NothingPlaying -> "NothingPlaying"
+        is Starting -> "Starting"
+        is Active -> "Active"
+        is Completed -> "Completed"
+        is Stopped -> "Stopped"
+        is Errored -> "Errored"
+    }
+
+    private val oneOfEachState: List<PlaybackSession> = listOf(
+        NothingPlaying,
+        Starting(a, 0.0, 1.0),
+        Active(a, 1.0),
+        Completed(a),
+        Stopped(a),
+        Errored(SessionEpisodeRef.IdOnly("a"), SessionErrorReason.SourceUnavailable),
+    )
+
+    @Test
+    fun `android-contract-01 状態は6値だけ`() {
+        assertEquals(6, oneOfEachState.size)
+        assertEquals(6, oneOfEachState.map(::stateName).toSet().size)
+    }
+
+    @Test
+    fun `android-contract-01 6状態と8操作の全組合せで11辺だけが遷移し残りはIllegalStateException`() {
+        val failure = Errored(SessionEpisodeRef.IdOnly("x"), SessionErrorReason.FetchFailed)
+        val operations: Map<String, (PlaybackSession) -> PlaybackSession> = mapOf(
+            "start" to { it.start(c, 0.0, 1.0) },
+            "retry" to { it.retry(c, 0.0, 1.0) },
+            "advance" to { it.advance(c, 0.0, 1.0) },
+            "playNow" to { it.playNow(c, 0.0, 1.0) },
+            "playerStarted" to { it.playerStarted() },
+            "playerEnded" to { it.playerEnded() },
+            "fail" to { it.fail(failure.ref, failure.reason) },
+            "queueExhausted" to { it.queueExhausted() },
+        )
+        val started = Starting(c, 0.0, 1.0)
+        val edges: Map<Pair<String, String>, PlaybackSession> = mapOf(
+            ("NothingPlaying" to "start") to started,
+            ("Stopped" to "start") to started,
+            ("Errored" to "start") to started,
+            ("Errored" to "retry") to started,
+            ("Completed" to "advance") to started,
+            ("Active" to "playNow") to started,
+            ("Starting" to "playerStarted") to Active(a, 1.0),
+            ("Active" to "playerEnded") to Completed(a),
+            ("Starting" to "fail") to failure,
+            ("Active" to "fail") to failure,
+            ("Completed" to "queueExhausted") to Stopped(a),
+        )
+
+        var transitions = 0
+        var rejections = 0
+        for (session in oneOfEachState) {
+            for ((operationName, operation) in operations) {
+                val label = "${stateName(session)} × $operationName"
+                val expected = edges[stateName(session) to operationName]
+                if (expected != null) {
+                    assertEquals(label, expected, operation(session))
+                    transitions++
+                } else {
+                    assertThrows(label, IllegalStateException::class.java) { operation(session) }
+                    rejections++
+                }
+            }
+        }
+
+        assertEquals(11, transitions)
+        assertEquals(37, rejections)
+    }
+
     // ---- 遷移表の外の辺（shared-dec-10・shared-dec-11・shared-dec-13。分母 11 に数えない） ----
 
     @Test
