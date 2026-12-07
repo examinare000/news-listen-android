@@ -17,6 +17,9 @@ import okhttp3.Response
  * トークン破棄の後に送る logout が、再ログインした新しいセッションのトークンで上書きされ、新しいセッションを
  * 破棄してしまうのを防ぐ（android-dec-53）。`X-API-Key` の付与は従来どおり。
  *
+ * login の要求（[ApiEndpoint.Login]）にも保存トークンを付けず、失効通知もしない。login の 401 は入力した
+ * 資格情報の誤りで、保存中のセッションの失効ではない（android-contract-23・android-dec-151）。
+ *
  * @param apiBaseUrl バックエンド API のベース URL。この host と一致するリクエストのみ対象。
  * @param apiKey `X-API-Key` ヘッダに付与する API キー（ゲートウェイ認証）。
  * @param onUnauthorized 失効通知（android-slice-auth-01・android-contract-13）。三点一致かつ `Authorization` ヘッダを
@@ -33,6 +36,12 @@ class AuthInterceptor(
     private val onUnauthorized: (attachedToken: String) -> Unit = {},
     private val tokenProvider: () -> String?,
 ) : Interceptor {
+    // 要求の URL を組む側（OkHttpApiClient）と同じ合成にして、base URL が path を持つ形でも一致させる。
+    private val loginPath = apiBaseUrl.newBuilder()
+        .addPathSegments(ApiEndpoint.Login.path.removePrefix("/"))
+        .build()
+        .encodedPath
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
         // scheme・host・port の三点一致で判定する。単なる host 比較では
@@ -46,7 +55,9 @@ class AuthInterceptor(
         val builder = original.newBuilder().header("X-API-Key", apiKey)
         // 送信時点のトークンを固定して保持する。応答後に再評価すると、応答を待つ間に
         // 差し替わった新しいトークンを誤って失効通知してしまう（android-contract-13 no_reevaluation）。
-        val attachedToken = if (original.header("Authorization") != null) null else tokenProvider()
+        val sendsWithoutStoredToken =
+            original.header("Authorization") != null || original.url.encodedPath == loginPath
+        val attachedToken = if (sendsWithoutStoredToken) null else tokenProvider()
         attachedToken?.let { token -> builder.header("Authorization", "Bearer $token") }
         val response = chain.proceed(builder.build())
         if (attachedToken != null && response.code == 401) {
