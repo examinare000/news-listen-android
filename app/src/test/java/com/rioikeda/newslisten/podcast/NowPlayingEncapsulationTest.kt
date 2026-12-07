@@ -210,4 +210,61 @@ class NowPlayingEncapsulationTest {
             assertEquals(listOf("Screen.kt: $word"), screenReferenceViolations(bad))
         }
     }
+
+    /**
+     * `QueueSheet` の「再生中」の区画が `QueueView.nowPlaying` だけで出し分けられていないときの違反を返す。
+     * 条件の式は行単位で読む（入れ子の括弧で切れる正規表現を避ける）。取り出せない形は通さず違反にする。
+     */
+    private fun nowPlayingSectionViolations(source: String): List<String> {
+        val lines = source.lines().map { it.trim() }
+        val violations = mutableListOf<String>()
+        if (lines.any { ("viewModel" + ".nowPlaying") in it }) violations += "ViewModel の nowPlaying を読んでいる"
+
+        val title = lines.indexOfFirst { "queue_section_now_playing" in it }
+        val condition = lines.take(title.coerceAtLeast(0))
+            .lastOrNull { it.startsWith("if (") && it.endsWith(") {") }
+            ?.removePrefix("if (")?.removeSuffix(") {")
+        if (condition == null) return violations + "区画の条件を取り出せない"
+
+        val bound = lines.firstNotNullOfOrNull {
+            Regex("""val (\w+) = queueView\.nowPlaying""").matchEntire(it)?.groupValues?.get(1)
+        }
+        val allowed = listOfNotNull(bound, "queueView.nowPlaying").map { "$it != null" }
+        if (condition !in allowed) violations += "区画の条件が QueueView.nowPlaying だけでない: $condition"
+
+        val row = lines.withIndex()
+            .indexOfFirst { (index, line) -> index > title && "QueueRow(entry = ${bound})" in line }
+        if (row < 0) violations += "区画に再生中の行が無い"
+        val upNext = lines.indexOfFirst { "queue_section_up_next" in it }
+        if (upNext < 0 || upNext < row) violations += "待機列の区画が再生中の区画の後に無い"
+        return violations
+    }
+
+    @Test
+    fun `android-contract-19 QueueSheetの再生中の区画の条件はQueueViewのnowPlayingだけで決まりviewModelのnowPlayingを読まない`() {
+        assertEquals(emptyList<String>(), nowPlayingSectionViolations(screenSources().getValue("QueueSheet.kt")))
+    }
+
+    @Test
+    fun `android-contract-19 再生中の区画の検査は両方を並べた条件とviewModelの読みと取り出せない形と行の欠落と並びの入れ替えを落とし正しい形を通す`() {
+        val bind = "val current = queueView.nowPlaying"
+        val condition = "if (current != null) {"
+        val title = "text = stringResource(R.string.queue_section_now_playing),"
+        val row = "QueueRow(entry = current)"
+        val upNext = "text = stringResource(R.string.queue_section_up_next),"
+        fun check(vararg lines: String) = nowPlayingSectionViolations(lines.joinToString("\n"))
+
+        assertEquals(emptyList<String>(), check(bind, condition, title, row, upNext))
+
+        val both = "nowPlaying != null && current != null"
+        assertEquals(
+            listOf("区画の条件が QueueView.nowPlaying だけでない: $both"),
+            check(bind, "if ($both) {", title, row, upNext),
+        )
+        val viewModelRead = "val nowPlaying by viewModel" + ".nowPlaying.collectAsState()"
+        assertEquals(listOf("ViewModel の nowPlaying を読んでいる"), check(viewModelRead, bind, condition, title, row, upNext))
+        assertEquals(listOf("区画の条件を取り出せない"), check(bind, title, row, upNext))
+        assertEquals(listOf("区画に再生中の行が無い"), check(bind, condition, title, upNext))
+        assertEquals(listOf("待機列の区画が再生中の区画の後に無い"), check(bind, upNext, condition, title, row))
+    }
 }
