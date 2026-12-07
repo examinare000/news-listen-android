@@ -2,6 +2,8 @@ package com.rioikeda.newslisten.auth.app
 
 import com.rioikeda.newslisten.auth.FakeApiClient
 import com.rioikeda.newslisten.auth.domain.AuthState
+import com.rioikeda.newslisten.auth.domain.IssuedSession
+import com.rioikeda.newslisten.auth.domain.LoginOutcome
 import com.rioikeda.newslisten.core.ApiException
 import com.rioikeda.newslisten.core.Difficulty
 import com.rioikeda.newslisten.core.PlaybackSpeed
@@ -85,10 +87,16 @@ class SubjectCleanupDepartureTest {
     /** 後始末が呼んだ主体の削除を記録して、中身は実物へ委ねる。直接交代では回収も同じ実体を消すので、呼出で区別する。 */
     private class RecordingAudioStore(private val delegate: AudioStore) : AudioStore by delegate {
         val removeSubjectCalls = mutableListOf<String>()
+        val reclaimCalls = mutableListOf<String?>()
 
         override fun removeSubject(subject: String) {
             removeSubjectCalls += subject
             delegate.removeSubject(subject)
+        }
+
+        override fun reclaim(currentSubject: String?) {
+            reclaimCalls += currentSubject
+            delegate.reclaim(currentSubject)
         }
     }
 
@@ -473,5 +481,120 @@ class SubjectCleanupDepartureTest {
 
         assertEquals(listOf("p1" to aUnsent.seconds), app.podcastApi.updatePlaybackPositionCalls)
         assertNull(device.positions.recordOf("B", "p1"))
+    }
+
+    /** A と B の音声と位置の記録がある端末で、起動時の解決が一時障害に終わった状態にする。 */
+    private suspend fun TestScope.givenUnresolvedWithAssets(app: Launch, device: Device) {
+        assertTrue(app.audio.save("A", "p1", byteArrayOf(1)))
+        assertTrue(app.audio.save("B", "p9", byteArrayOf(9)))
+        listOf(aUnsent, aSent, bSent).forEach(device.positions::seed)
+
+        app.session.refreshAuth()
+        runCurrent()
+
+        assertEquals(AuthState.Unknown, app.session.authState.value)
+        assertEquals("未確定の間に回収した", emptyList<String?>(), app.audioStore.reclaimCalls)
+        assertEquals("音声のディレクトリの一覧", setOf("A", "B"), cachedSubjects())
+        assertTrue(app.audio.isCached("A", "p1"))
+        assertEquals(listOf(aUnsent, aSent, bSent), device.positions.all())
+    }
+
+    private fun assertReclaimedForBOnce(app: Launch, device: Device) {
+        assertEquals("回収はちょうど 1 回", listOf("B"), app.audioStore.reclaimCalls)
+        assertEquals("音声のディレクトリの一覧", setOf("B"), cachedSubjects())
+        assertTrue(app.audio.isCached("B", "p9"))
+        assertEquals("位置の記録は B の分だけが残る", listOf(bSent), device.positions.all())
+    }
+
+    @Test
+    fun `shared-leave-08 未確定の間は回収せずAの資産が残り確定で回収が1回走り確定した主体以外が消える`() = runTest {
+        val device = Device(token = "token-a")
+        var online = false
+        val app = launchApp(
+            device,
+            onMe = { if (online) user("B") else throw ApiException.NetworkError(RuntimeException("offline")) },
+        )
+        givenUnresolvedWithAssets(app, device)
+
+        online = true
+        app.session.refreshAuth()
+        runCurrent()
+
+        assertReclaimedForBOnce(app, device)
+    }
+
+    @Test
+    fun `shared-leave-08 未確定から未認証に確定したら回収が1回走り全主体の資産が消える`() = runTest {
+        val device = Device(token = "token-a")
+        var online = false
+        val app = launchApp(
+            device,
+            onMe = {
+                if (online) throw ApiException.Unauthorized()
+                throw ApiException.NetworkError(RuntimeException("offline"))
+            },
+        )
+        givenUnresolvedWithAssets(app, device)
+
+        online = true
+        app.session.refreshAuth()
+        runCurrent()
+
+        assertEquals(AuthState.Unauthenticated, app.session.authState.value)
+        assertEquals("回収はちょうど 1 回", listOf<String?>(null), app.audioStore.reclaimCalls)
+        assertEquals("音声のディレクトリの一覧", emptySet<String>(), cachedSubjects())
+        assertEquals(emptyList<PositionRecord>(), device.positions.all())
+    }
+
+    @Test
+    fun `shared-leave-09 未確定の間のBのloginで回収が1回走りAが消えBが残り以後の再試行と同じ主体のloginで増えない`() = runTest {
+        val device = Device(token = "token-a")
+        var online = false
+        val app = launchApp(
+            device,
+            onMe = { if (online) user("B") else throw ApiException.NetworkError(RuntimeException("offline")) },
+            onLogin = { _, _ -> LoginResponse(token = "token-b", user = user("B")) },
+        )
+        givenUnresolvedWithAssets(app, device)
+
+        assertEquals(LoginOutcome.Established, app.session.login("b", "pw"))
+        runCurrent()
+
+        assertReclaimedForBOnce(app, device)
+
+        // 回収がもう一度走れば消える資産を置き直す。
+        assertTrue(app.audio.save("A", "p2", byteArrayOf(2)))
+        online = true
+        app.session.refreshAuth()
+        assertEquals(LoginOutcome.Established, app.session.login("b", "pw"))
+        runCurrent()
+
+        assertEquals("確定の後に回収が増えた", listOf("B"), app.audioStore.reclaimCalls)
+        assertTrue("確定の後の回収で置き直した音声が消えた", app.audio.isCached("A", "p2"))
+    }
+
+    @Test
+    fun `shared-leave-09 未確定の間のBのpasskey loginで回収が1回走り以後の再試行で増えない`() = runTest {
+        val device = Device(token = "token-a")
+        var online = false
+        val app = launchApp(
+            device,
+            onMe = { if (online) user("B") else throw ApiException.NetworkError(RuntimeException("offline")) },
+        )
+        givenUnresolvedWithAssets(app, device)
+
+        val outcome = app.session.completePasskeyLogin(IssuedSession("token-b", user("B").toAccountUser()))
+        runCurrent()
+
+        assertEquals(LoginOutcome.Established, outcome)
+        assertReclaimedForBOnce(app, device)
+
+        assertTrue(app.audio.save("A", "p2", byteArrayOf(2)))
+        online = true
+        app.session.refreshAuth()
+        runCurrent()
+
+        assertEquals("確定の後に回収が増えた", listOf("B"), app.audioStore.reclaimCalls)
+        assertTrue("確定の後の回収で置き直した音声が消えた", app.audio.isCached("A", "p2"))
     }
 }

@@ -55,7 +55,6 @@ fun QueueSheet(
     modifier: Modifier = Modifier
 ) {
     val queueView by viewModel.queueView.collectAsState()
-    val nowPlaying by viewModel.nowPlaying.collectAsState()
     val scope = rememberCoroutineScope()
 
     Scaffold(
@@ -81,7 +80,7 @@ fun QueueSheet(
         ) {
             // 再生中セクション（nowPlaying があるときのみ表示。QueueView.nowPlaying は nowPlaying が null のとき null）
             val current = queueView.nowPlaying
-            if (nowPlaying != null && current != null) {
+            if (current != null) {
                 item {
                     Text(
                         text = stringResource(R.string.queue_section_now_playing),
