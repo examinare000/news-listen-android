@@ -227,6 +227,42 @@ class AuthSessionTest {
     }
 
     @Test
+    fun `android-contract-12 C3 トークンありでmeがServerError500ならUnknownのままトークンを保持しlastFailureを立てる`() = runTest {
+        val sessionStore = InMemorySessionStore(initialToken = "token-abc")
+        val viewModel = newSession(
+            apiClient = FakeApiClient(onMe = { throw ApiException.ServerError(500) }),
+            sessionStore = sessionStore,
+        )
+
+        viewModel.refreshAuth()
+
+        assertEquals(AuthState.Unknown, viewModel.authState.value)
+        assertEquals("token-abc", sessionStore.load())
+        assertTrue(
+            "lastFailure が ServerError でない: ${viewModel.lastFailure.value}",
+            viewModel.lastFailure.value is ApiException.ServerError,
+        )
+    }
+
+    @Test
+    fun `android-contract-12 C3 トークンありでmeがServerError503ならUnknownのままトークンを保持しlastFailureを立てる`() = runTest {
+        val sessionStore = InMemorySessionStore(initialToken = "token-abc")
+        val viewModel = newSession(
+            apiClient = FakeApiClient(onMe = { throw ApiException.ServerError(503) }),
+            sessionStore = sessionStore,
+        )
+
+        viewModel.refreshAuth()
+
+        assertEquals(AuthState.Unknown, viewModel.authState.value)
+        assertEquals("token-abc", sessionStore.load())
+        assertTrue(
+            "lastFailure が ServerError でない: ${viewModel.lastFailure.value}",
+            viewModel.lastFailure.value is ApiException.ServerError,
+        )
+    }
+
+    @Test
     fun rerun_1回目はNetworkErrorで2回目は成功しAuthenticatedになりlastFailureが消える() = runTest {
         // verifies: android-contract-12
         var callCount = 0
