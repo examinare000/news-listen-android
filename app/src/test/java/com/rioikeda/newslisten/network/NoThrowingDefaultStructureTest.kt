@@ -765,4 +765,140 @@ class NoThrowingDefaultStructureTest {
             assertEquals(code, setOf("network/OkHttpApiClient.kt"), unregisterEndpointFiles(sources))
         }
     }
+
+    /** `error(` を含む行を「パス:行番号」で返す。 */
+    private fun errorCallHits(path: String, code: String): List<String> {
+        return code.lines().mapIndexedNotNull { index, line ->
+            if (line.contains("error(")) "$path:${index + 1}" else null
+        }
+    }
+
+    @Test
+    fun `android-contract-18 C2 mainのソースにerrorの呼出が無い`() {
+        val files = resolveMainSourceRoot().walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+
+        assertTrue("走査するファイルが無い", files.isNotEmpty())
+        assertEquals(emptyList<String>(), files.flatMap { errorCallHits(it.path, it.readText()) })
+    }
+
+    @Test
+    fun `android-contract-18 C2 errorの検査は既定の実装と本体の中の呼出を落とし似た字面を通す`() {
+        assertEquals(
+            listOf("X.kt:1"),
+            errorCallHits("X.kt", "interface X { fun f(): Int = error(\"not implemented\") }"),
+        )
+        assertEquals(
+            listOf("X.kt:3"),
+            errorCallHits("X.kt", "fun g(): Int {\n    val a = 1\n    return error(\"x\")\n}"),
+        )
+        assertEquals(
+            emptyList<String>(),
+            errorCallHits("X.kt", "val errorMessage = \"\"\nval reason = SessionErrorReason.Expired\nonError(e)"),
+        )
+    }
+
+    /** `interface ApiClient` の上位型に `PodcastApi` があるか、宣言を読めなければ違反を返す。 */
+    private fun apiClientSupertypeViolations(code: String): List<String> {
+        val declaration = Regex("""\binterface\s+ApiClient\b""").find(code)
+            ?: return listOf("interface ApiClient の宣言が無い")
+        val bodyStart = code.indexOf('{', declaration.range.last)
+        if (bodyStart < 0) return listOf("interface ApiClient に本体の { が無い")
+        val supertypes = code.substring(declaration.range.first, bodyStart)
+        return if (Regex("""\bPodcastApi\b""").containsMatchIn(supertypes)) {
+            listOf("interface ApiClient の上位型に PodcastApi がある: $supertypes")
+        } else {
+            emptyList()
+        }
+    }
+
+    @Test
+    fun `android-contract-18 C7 ApiClientの上位型にPodcastApiが無い`() {
+        val root = resolveMainSourceRoot()
+        val file = root.walkTopDown().firstOrNull { it.name == "ApiClient.kt" }
+            ?: error("走査ルート $root に ApiClient.kt が見つからない")
+
+        assertEquals(emptyList<String>(), apiClientSupertypeViolations(file.readText()))
+    }
+
+    @Test
+    fun `android-contract-18 C7 上位型の検査は継承と宣言の欠落を落とし本体の語を通す`() {
+        val ignored = listOf(
+            "interface ApiClient {\n}",
+            "interface ApiClient {\n    // PodcastApi は継承しない\n    fun podcastApiLike(): PodcastApi\n}",
+            "interface ApiClient {\n}\nclass PodcastApiAdapter(private val apiClient: ApiClient) : PodcastApi {\n}",
+        )
+        for (code in ignored) {
+            assertEquals(code, emptyList<String>(), apiClientSupertypeViolations(code))
+        }
+
+        val violating = listOf(
+            "interface ApiClient : PodcastApi {\n}",
+            "interface ApiClient : Foo, PodcastApi {\n}",
+            "class Other {\n}",
+        )
+        for (code in violating) {
+            assertFalse(code, apiClientSupertypeViolations(code).isEmpty())
+        }
+    }
+
+    /**
+     * `EpisodeCatalog(` と `PlaybackCoordinator(` の呼出の `podcastApi =` が `PodcastApiAdapter(` でなければ違反を返す。
+     * 隣の呼出の引数を拾わないように、各呼出の括弧の中だけを読む。
+     */
+    private fun podcastApiWiringViolations(code: String): List<String> {
+        return listOf("EpisodeCatalog", "PlaybackCoordinator").mapNotNull { name ->
+            val call = Regex("""\b$name\(""").find(code) ?: return@mapNotNull "$name( の呼出が無い"
+            val end = closingIndexOf(code, call.range.last)
+            if (end < 0) return@mapNotNull "$name( の引数が閉じていない"
+            val arguments = code.substring(call.range.last + 1, end)
+            val argument = Regex("""\bpodcastApi\s*=\s*""").find(arguments)
+                ?: return@mapNotNull "$name( に podcastApi = が無い"
+            val value = arguments.substring(argument.range.last + 1)
+            if (value.startsWith("PodcastApiAdapter(")) {
+                null
+            } else {
+                "$name の podcastApi が PodcastApiAdapter( でない: ${value.substringBefore('\n')}"
+            }
+        }
+    }
+
+    @Test
+    fun `android-contract-18 C8 再生の2つの呼出はPodcastApiAdapterを受け取る`() {
+        val root = resolveMainSourceRoot()
+        val file = root.walkTopDown().firstOrNull { it.name == "AppContainer.kt" }
+            ?: error("走査ルート $root に AppContainer.kt が見つからない")
+
+        assertEquals(emptyList<String>(), podcastApiWiringViolations(file.readText().withoutCommentLines()))
+    }
+
+    @Test
+    fun `android-contract-18 C8 結線の検査は正しい形を通し片方の差し替えと欠落を落とす`() {
+        val correct = """
+            EpisodeCatalog(
+                podcastApi = PodcastApiAdapter(apiClient),
+                afterRefresh = { a(it); b(it) },
+            )
+            PlaybackCoordinator(
+                podcastApi = PodcastApiAdapter(apiClient),
+                playerController = p,
+            )
+        """.trimIndent()
+        assertEquals(emptyList<String>(), podcastApiWiringViolations(correct))
+
+        val catalog = "EpisodeCatalog(\n    podcastApi = PodcastApiAdapter(apiClient)"
+        val coordinator = "PlaybackCoordinator(\n    podcastApi = PodcastApiAdapter(apiClient)"
+        val violating = mapOf(
+            "EpisodeCatalog に apiClient" to
+                correct.replace(catalog, "EpisodeCatalog(\n    podcastApi = apiClient"),
+            "PlaybackCoordinator に apiClient" to
+                correct.replace(coordinator, "PlaybackCoordinator(\n    podcastApi = apiClient"),
+            "別の adapter" to
+                correct.replace(catalog, "EpisodeCatalog(\n    podcastApi = OtherAdapter(apiClient)"),
+            "podcastApi の引数が無い" to correct.replace("$catalog,\n", "EpisodeCatalog(\n"),
+            "呼出が無い" to correct.substringBefore("PlaybackCoordinator("),
+        )
+        for ((label, code) in violating) {
+            assertFalse(label, podcastApiWiringViolations(code).isEmpty())
+        }
+    }
 }
