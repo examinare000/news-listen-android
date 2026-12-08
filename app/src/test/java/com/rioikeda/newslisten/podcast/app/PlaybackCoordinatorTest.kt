@@ -4229,6 +4229,14 @@ class PlaybackCoordinatorTest {
             assertEquals(starting(pB), coordinator.session.value)
             assertEquals(pB, coordinator.queue.value.current)
             assertEquals(playable(pB).audioUrl, player.prepareCalls.lastOrNull())
+
+            gate.complete(Unit)
+            runCurrent()
+
+            assertEquals("応答の後: session", starting(pB), coordinator.session.value)
+            assertEquals("応答の後: キューの現在", pB, coordinator.queue.value.current)
+            assertEquals("応答の後: prepare", playable(pB).audioUrl, player.prepareCalls.lastOrNull())
+            assertEquals("応答の後: 位置の送信", listOf("pA" to 300.0), apiClient.updatePlaybackPositionCalls)
         } finally {
             gate.complete(Unit)
             runCurrent()
