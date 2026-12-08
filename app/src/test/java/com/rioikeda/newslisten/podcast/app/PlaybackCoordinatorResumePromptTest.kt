@@ -680,4 +680,70 @@ class PlaybackCoordinatorResumePromptTest {
         assertNull("印が tA に戻ると tM の方が新しく差が 60 なので確認が出てしまう", coordinator.resumePrompt.value)
         assertEquals(playsBefore + 1, player.playCallCount)
     }
+
+    // --- 確認の表示中に位置が動く・開始する ---
+
+    @Test
+    fun `shared-sync-13 C5 確認の表示中に位置が動いたらこの端末の位置からは選んだ時点の位置を記録する`() = runTest {
+        val s = givenPausedWithOtherDeviceRecord()
+        try {
+            s.showPrompt()
+            s.player.setPosition(45.0)
+            assertEquals("Given: 確認は残っている", ResumePrompt("p1", 30.0, 90.0), s.coordinator.resumePrompt.value)
+            val tN = tP.plusSeconds(20)
+            clock.now = tN
+
+            s.coordinator.choosePosition(ResumeChoice.ThisDevice)
+            runCurrent()
+
+            assertEquals(PositionRecord("u1", "p1", 45.0, tN, unsent = true), store.writes.lastOrNull())
+            assertEquals("p1" to 45.0, s.apiClient.updatePlaybackPositionCalls.lastOrNull())
+            assertTrue("位置を動かしていない", s.player.seekCalls.isEmpty())
+        } finally {
+            // 位置同期のタイマーを残さない。
+            s.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    /** 確認の表示中に [episodeId] の開始を要求し、取得を返した後に再生が始まることを確かめる。 */
+    private suspend fun TestScope.assertStartDuringPromptPlays(episodeId: String) {
+        val gate = CompletableDeferred<Unit>()
+        val s = givenPausedWithOtherDeviceRecord()
+        try {
+            s.showPrompt()
+            fetchGate = gate
+            val pausesBefore = s.player.pauseCallCount
+            launch { s.coordinator.playNow(episodeId) }
+            runCurrent()
+            assertNull("Given: 確認は消えている", s.coordinator.resumePrompt.value)
+            assertEquals("Given: 取得の間は play しない", s.playCountBefore, s.player.playCallCount)
+
+            gate.complete(Unit)
+            runCurrent()
+
+            assertEquals("https://example.com/$episodeId.mp3", s.player.prepareCalls.lastOrNull())
+            assertEquals(s.playCountBefore + 1, s.player.playCallCount)
+            val started = s.coordinator.session.value
+            assertEquals("session=$started", episodeId, (started as? PlaybackSession.Starting)?.episode?.id)
+
+            emit(s.player, PlaybackState.Playing(0.0, 600.0))
+            val active = s.coordinator.session.value
+            assertEquals("session=$active", episodeId, (active as? PlaybackSession.Active)?.episode?.id)
+            assertEquals("開始の要求から再生中まで pause しない", pausesBefore, s.player.pauseCallCount)
+        } finally {
+            gate.complete(Unit)
+            runCurrent()
+            s.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-sync-15 C7 確認の表示中に別のepisodeを始めると取得の後に再生が始まる`() = runTest {
+        assertStartDuringPromptPlays("p2")
+    }
+
+    @Test
+    fun `shared-sync-15 C7 確認の表示中に同じepisodeを始めると取得の後に再生が始まる`() = runTest {
+        assertStartDuringPromptPlays("p1")
+    }
 }

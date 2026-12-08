@@ -35,9 +35,11 @@ import com.rioikeda.newslisten.preferences.InMemoryPreferencesStore
 import com.rioikeda.newslisten.preferences.app.PreferencesStore
 import java.io.IOException
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -3779,5 +3781,593 @@ class PlaybackCoordinatorTest {
         assertEquals(pB, coordinator.queue.value.current)
         assertSharedInv01(coordinator)
         coordinator.stopForSubjectLeave()
+    }
+
+    // --- 開始中・停止・完聴の前進待ちでの公開操作の直後の不変条件（shared-session-04） ---
+
+    private fun apiAnsweringAnyId() = FakePodcastApiClient(
+        onFetchPodcast = { id -> podcast(id = id) },
+        onUpdatePlaybackPosition = { id, _ -> podcast(id = id) },
+    )
+
+    private suspend fun PlaybackCoordinator.queuePbAndPc() {
+        addToQueue(podcast(id = "pB"))
+        addToQueue(podcast(id = "pC"))
+        assertEquals(listOf("pA", "pB", "pC"), queue.value.items.map { it.id })
+        assertEquals("pA", queue.value.current?.id)
+    }
+
+    private suspend fun TestScope.givenStarting(): QueuedScene {
+        val player = FakePlayerController()
+        lateinit var position: PositionWiring
+        val coordinator = newCoordinator(apiAnsweringAnyId(), player, onWiring = { position = it })
+        coordinator.stoppingIfFails {
+            coordinator.playNow(podcast(id = "pA"))
+            coordinator.queuePbAndPc()
+            assertEquals(starting(podcast(id = "pA")), coordinator.session.value)
+        }
+        return QueuedScene(coordinator, player, position.store)
+    }
+
+    /** Given の途中で失敗しても位置同期のタイマーを残さない。成功した後の後片付けは呼び出し側が持つ。 */
+    private suspend fun PlaybackCoordinator.stoppingIfFails(given: suspend () -> Unit) {
+        var completed = false
+        try {
+            given()
+            completed = true
+        } finally {
+            if (!completed) stopForSubjectLeave()
+        }
+    }
+
+    private suspend fun TestScope.givenStopped(): QueuedScene {
+        val player = FakePlayerController()
+        lateinit var position: PositionWiring
+        val coordinator = newCoordinator(apiAnsweringAnyId(), player, onWiring = { position = it })
+        coordinator.stoppingIfFails {
+            coordinator.playNow(podcast(id = "pA"))
+            emitPlaying(player)
+            emit(player, PlaybackState.Ended(300.0))
+            assertEquals(Stopped(playable(podcast(id = "pA"))), coordinator.session.value)
+            coordinator.queuePbAndPc()
+        }
+        return QueuedScene(coordinator, player, position.store)
+    }
+
+    @Test
+    fun `shared-session-04 C3 C7 Startingで全公開操作の後もsessionとキューの現在が一致する`() = runTest {
+        assertInvariantAfterEach("Starting", publicOperations) { givenStarting() }
+    }
+
+    @Test
+    fun `shared-session-04 C4 C7 Stoppedで全公開操作の後もsessionとキューの現在が一致する`() = runTest {
+        assertInvariantAfterEach("Stopped", publicOperations) { givenStopped() }
+    }
+
+    @Test
+    fun `shared-session-04 C4 C7 Completedで全公開操作の後も取得を返した後もsessionとキューの現在が一致する`() = runTest {
+        // WHY 操作を launch する: 前進が取得を待つ間は playNow が戻らないため、直接待つ補助は使えない。
+        for ((operationName, operation) in publicOperations) {
+            val (pA, pB, pC, pD) = listOf("pA", "pB", "pC", "pD").map { podcast(id = it) }
+            val gate = CompletableDeferred<Unit>()
+            val player = FakePlayerController()
+            val apiClient = gatedApiClient(listOf(pA, pB, pC, pD), fetchGates = mapOf("pB" to gate))
+            val coordinator = newCoordinator(apiClient, player)
+            var job: Job? = null
+            var phase = "Given"
+            try {
+                coordinator.playNow(pA)
+                emitPlaying(player)
+                coordinator.addToQueue(pB)
+                coordinator.addToQueue(pC)
+                emit(player, PlaybackState.Ended(300.0))
+                assertEquals(Completed(playable(pA)), coordinator.session.value)
+                assertEquals(pA, coordinator.queue.value.current)
+                assertEquals("Given: 自動の前進は pB の取得で止まっている", listOf("pA", "pB"), apiClient.fetchPodcastCalls)
+
+                phase = "取得を止めたまま"
+                job = launch { operation(coordinator) }
+                runCurrent()
+                assertSharedInv01(coordinator)
+
+                phase = "取得を返した後"
+                gate.complete(Unit)
+                runCurrent()
+                assertSharedInv01(coordinator)
+            } catch (e: AssertionError) {
+                throw AssertionError("Completed の $operationName（$phase）: ${e.message}", e)
+            } finally {
+                gate.complete(Unit)
+                runCurrent()
+                coordinator.stopForSubjectLeave()
+                job?.cancel()
+            }
+        }
+    }
+
+    // --- Errored からの retry（shared-session-02・12・android-contract-08） ---
+
+    /** どの id にも応え、[fails] が真の間は pB の取得だけが失敗する。 */
+    private fun apiFailingOnlyPb(fails: () -> Boolean = { true }) = FakePodcastApiClient(
+        onFetchPodcast = { id ->
+            if (id == "pB" && fails()) throw ApiException.NetworkError(IOException("offline"))
+            podcast(id = id)
+        },
+        onUpdatePlaybackPosition = { id, _ -> podcast(id = id) },
+    )
+
+    @Test
+    fun `shared-session-02 C4 Erroredからのretryはplayerのplayを呼びStartingからActiveへ進む`() = runTest {
+        val scene = givenErrored()
+        try {
+            val playsBefore = scene.player.playCallCount
+            val pB = podcast(id = "pB")
+
+            scene.coordinator.retry()
+            runCurrent()
+
+            assertEquals(playsBefore + 1, scene.player.playCallCount)
+            assertEquals(playable(pB).audioUrl, scene.player.prepareCalls.lastOrNull())
+            assertEquals(starting(pB), scene.coordinator.session.value)
+
+            emitPlaying(scene.player)
+            assertEquals(Active(playable(pB), 1.0), scene.coordinator.session.value)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-12 C2 android-contract-08 C5 FetchFailedのErroredからオフラインでretryするとSourceUnavailableになる`() = runTest {
+        val monitor = StubNetworkMonitor(initialIsOnline = true)
+        val apiClient = apiFailingOnlyPb()
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(apiClient, player, networkMonitor = monitor)
+        try {
+            coordinator.playNow(podcast(id = "pA"))
+            coordinator.addToQueue(podcast(id = "pB"))
+            coordinator.addToQueue(podcast(id = "pC"))
+            emit(player, PlaybackState.Ended(300.0))
+            assertEquals(erroredIdOnly("pB", SessionErrorReason.FetchFailed), coordinator.session.value)
+            val fetchesBefore = apiClient.fetchPodcastCalls.toList()
+            val preparesBefore = player.prepareCalls.toList()
+
+            monitor.setOnline(false)
+            coordinator.retry()
+            runCurrent()
+
+            assertEquals(erroredIdOnly("pB", SessionErrorReason.SourceUnavailable), coordinator.session.value)
+            assertEquals(fetchesBefore, apiClient.fetchPodcastCalls)
+            assertEquals(preparesBefore, player.prepareCalls)
+            assertEquals("オフラインのため再生できません", coordinator.notice.value.text())
+            assertSharedInv01(coordinator)
+        } finally {
+            coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-12 C2 android-contract-08 C5 SourceUnavailableのErroredからオンラインで取得に失敗するとFetchFailedになる`() = runTest {
+        val monitor = StubNetworkMonitor(initialIsOnline = true)
+        val apiClient = apiFailingOnlyPb()
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(apiClient, player, networkMonitor = monitor)
+        try {
+            coordinator.playNow(podcast(id = "pA"))
+            coordinator.addToQueue(podcast(id = "pB"))
+            monitor.setOnline(false)
+            emit(player, PlaybackState.Ended(300.0))
+            assertEquals(erroredIdOnly("pB", SessionErrorReason.SourceUnavailable), coordinator.session.value)
+            val fetchesBefore = apiClient.fetchPodcastCalls.toList()
+
+            monitor.setOnline(true)
+            runCurrent()
+            coordinator.retry()
+            runCurrent()
+
+            assertEquals(erroredIdOnly("pB", SessionErrorReason.FetchFailed), coordinator.session.value)
+            assertEquals(fetchesBefore + "pB", apiClient.fetchPodcastCalls)
+            assertSharedInv01(coordinator)
+        } finally {
+            coordinator.stopForSubjectLeave()
+        }
+    }
+
+    // --- Active 以外では位置も完聴も記録しない（shared-session-05・android-contract-21） ---
+
+    private class Recorded(
+        val coordinator: PlaybackCoordinator,
+        val player: FakePlayerController,
+        val apiClient: FakePodcastApiClient,
+        val store: FakePositionStore,
+        /** 真の間は pB の取得だけが失敗する。 */
+        val bFails: AtomicBoolean,
+    )
+
+    private fun TestScope.newRecorded(): Recorded {
+        val bFails = AtomicBoolean(false)
+        val apiClient = apiFailingOnlyPb { bFails.get() }
+        val player = FakePlayerController()
+        lateinit var position: PositionWiring
+        val coordinator = newCoordinator(apiClient, player, onWiring = { position = it })
+        return Recorded(coordinator, player, apiClient, position.store, bFails)
+    }
+
+    private suspend fun TestScope.startPa(scene: Recorded) {
+        scene.coordinator.playNow(podcast(id = "pA"))
+        emitPlaying(scene.player)
+    }
+
+    private suspend fun TestScope.reachActive(scene: Recorded) {
+        startPa(scene)
+        assertEquals(Active(playable(podcast(id = "pA")), 1.0), scene.coordinator.session.value)
+    }
+
+    private suspend fun TestScope.reachFetchErrored(scene: Recorded) {
+        scene.bFails.set(true)
+        startPa(scene)
+        scene.coordinator.addToQueue(podcast(id = "pB"))
+        scene.coordinator.addToQueue(podcast(id = "pC"))
+        emit(scene.player, PlaybackState.Ended(300.0))
+        assertEquals(erroredIdOnly("pB", SessionErrorReason.FetchFailed), scene.coordinator.session.value)
+        assertEquals("pB", scene.coordinator.queue.value.current?.id)
+        scene.bFails.set(false)
+    }
+
+    private suspend fun TestScope.reachPlayerErrored(scene: Recorded) {
+        startPa(scene)
+        emit(scene.player, PlaybackState.Failed(PlaybackFailureReason.Network))
+        assertEquals(erroredLoaded(podcast(id = "pA"), PlaybackFailureReason.Network), scene.coordinator.session.value)
+        assertEquals("pA", scene.coordinator.queue.value.current?.id)
+    }
+
+    private suspend fun TestScope.reachStopped(scene: Recorded) {
+        startPa(scene)
+        emit(scene.player, PlaybackState.Ended(300.0))
+        assertEquals(Stopped(playable(podcast(id = "pA"))), scene.coordinator.session.value)
+        assertEquals("pA", scene.coordinator.queue.value.current?.id)
+    }
+
+    private fun assertNothingPlayingYet(scene: Recorded) {
+        assertEquals(NothingPlaying, scene.coordinator.session.value)
+        assertTrue(scene.coordinator.queue.value.items.isEmpty())
+    }
+
+    /** 状態ごとに組み直し、失敗の message に [label] を付け、成否を問わず位置同期のタイマーを残さない。 */
+    private suspend fun TestScope.withRecorded(label: String, block: suspend TestScope.(Recorded) -> Unit) {
+        val scene = newRecorded()
+        try {
+            block(scene)
+        } catch (e: AssertionError) {
+            throw AssertionError("$label: ${e.message}", e)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-session-05 C5 android-contract-21 C7 C8 ErroredとStoppedからの切り替えは位置を送らない`() = runTest {
+        class Switch(
+            val label: String,
+            val given: suspend TestScope.(Recorded) -> Unit,
+            val operation: suspend (PlaybackCoordinator) -> Unit,
+            val startedId: String,
+        )
+        val playNowPd: suspend (PlaybackCoordinator) -> Unit = { it.playNow(podcast(id = "pD")) }
+        val retry: suspend (PlaybackCoordinator) -> Unit = { it.retry() }
+        val switches = listOf(
+            Switch("取得失敗の Errored から playNow", { reachFetchErrored(it) }, playNowPd, "pD"),
+            Switch("取得失敗の Errored から retry", { reachFetchErrored(it) }, retry, "pB"),
+            Switch("player 失敗の Errored から playNow", { reachPlayerErrored(it) }, playNowPd, "pD"),
+            Switch("player 失敗の Errored から retry", { reachPlayerErrored(it) }, retry, "pA"),
+            Switch("Stopped から playNow", { reachStopped(it) }, playNowPd, "pD"),
+        )
+        for (switch in switches) {
+            withRecorded(switch.label) { scene ->
+                switch.given(this, scene)
+                runCurrent()
+                scene.player.setPosition(50.0)
+                val sendsBefore = scene.apiClient.updatePlaybackPositionCalls.toList()
+                val writesBefore = scene.store.writes.size
+
+                switch.operation(scene.coordinator)
+                runCurrent()
+
+                assertEquals(sendsBefore, scene.apiClient.updatePlaybackPositionCalls)
+                assertEquals(writesBefore, scene.store.writes.size)
+                assertEquals(starting(podcast(id = switch.startedId)), scene.coordinator.session.value)
+            }
+        }
+    }
+
+    @Test
+    fun `shared-session-05 C5 Activeからの切り替えは位置を1件送る`() = runTest {
+        withRecorded("Active から playNow") { scene ->
+            reachActive(scene)
+            runCurrent()
+            scene.player.setPosition(50.0)
+            val sendsBefore = scene.apiClient.updatePlaybackPositionCalls.toList()
+            val writesBefore = scene.store.writes.size
+
+            scene.coordinator.playNow(podcast(id = "pD"))
+            runCurrent()
+
+            assertEquals(sendsBefore + ("pA" to 50.0), scene.apiClient.updatePlaybackPositionCalls)
+            assertEquals(writesBefore + 1, scene.store.writes.size)
+        }
+    }
+
+    /** 直前の事象が `Playing` の `Paused`。続けて周期の契機を超える時間を進める。 */
+    private fun TestScope.emitPlayingThenPaused(player: FakePlayerController) {
+        emitPlaying(player)
+        emit(player, PlaybackState.Paused(30.0, 300.0))
+        advanceTimeBy(30_000)
+        runCurrent()
+    }
+
+    @Test
+    fun `shared-session-05 C6 Active以外のPausedは位置を記録しない`() = runTest {
+        val states: Map<String, suspend TestScope.(Recorded) -> Unit> = mapOf(
+            "取得失敗の Errored" to { reachFetchErrored(it) },
+            "player 失敗の Errored" to { reachPlayerErrored(it) },
+            "Stopped" to { reachStopped(it) },
+            "何も再生していない" to { assertNothingPlayingYet(it) },
+        )
+        for ((stateName, given) in states) {
+            withRecorded(stateName) { scene ->
+                given(scene)
+                runCurrent()
+                val sessionBefore = scene.coordinator.session.value
+                val sendsBefore = scene.apiClient.updatePlaybackPositionCalls.toList()
+                val writesBefore = scene.store.writes.size
+
+                emitPlayingThenPaused(scene.player)
+
+                assertEquals(sendsBefore, scene.apiClient.updatePlaybackPositionCalls)
+                assertEquals(writesBefore, scene.store.writes.size)
+                assertEquals(sessionBefore, scene.coordinator.session.value)
+            }
+        }
+    }
+
+    @Test
+    fun `shared-session-05 C6 ActiveのPausedは位置を1件送る`() = runTest {
+        withRecorded("Active") { scene ->
+            reachActive(scene)
+            val sendsBefore = scene.apiClient.updatePlaybackPositionCalls.toList()
+
+            emitPlayingThenPaused(scene.player)
+
+            assertEquals(sendsBefore + ("pA" to 30.0), scene.apiClient.updatePlaybackPositionCalls)
+        }
+    }
+
+    @Test
+    fun `shared-session-05 C7 Active以外のEndedは完聴を記録しない`() = runTest {
+        class Completion(val label: String, val given: suspend TestScope.(Recorded) -> Unit, val endedAt: Double)
+        val completions = listOf(
+            // WHY 301.0: Given の最後の事象が Ended(300.0) で、同じ値は届かない。
+            Completion("取得失敗の Errored", { reachFetchErrored(it) }, 301.0),
+            Completion("player 失敗の Errored", { reachPlayerErrored(it) }, 300.0),
+            Completion("何も再生していない", { assertNothingPlayingYet(it) }, 300.0),
+        )
+        for (completion in completions) {
+            withRecorded(completion.label) { scene ->
+                completion.given(this, scene)
+                runCurrent()
+                val sessionBefore = scene.coordinator.session.value
+                val queueBefore = scene.coordinator.queue.value
+                val completedBefore = scene.apiClient.markCompletedCalls.toList()
+                val sendsBefore = scene.apiClient.updatePlaybackPositionCalls.toList()
+                val writesBefore = scene.store.writes.size
+
+                emit(scene.player, PlaybackState.Ended(completion.endedAt))
+
+                assertEquals(completedBefore, scene.apiClient.markCompletedCalls)
+                assertEquals(sendsBefore, scene.apiClient.updatePlaybackPositionCalls)
+                assertEquals(writesBefore, scene.store.writes.size)
+                assertEquals(sessionBefore, scene.coordinator.session.value)
+                assertEquals(queueBefore, scene.coordinator.queue.value)
+            }
+        }
+    }
+
+    @Test
+    fun `shared-session-05 C7 ActiveのEndedは完聴を記録して位置を送る`() = runTest {
+        withRecorded("Active") { scene ->
+            reachActive(scene)
+            val completedBefore = scene.apiClient.markCompletedCalls.toList()
+            val sendsBefore = scene.apiClient.updatePlaybackPositionCalls.toList()
+
+            emit(scene.player, PlaybackState.Ended(300.0))
+
+            assertEquals(completedBefore + "pA", scene.apiClient.markCompletedCalls)
+            assertEquals(sendsBefore + ("pA" to 300.0), scene.apiClient.updatePlaybackPositionCalls)
+        }
+    }
+
+    // --- 自動の前進の速度と順序（shared-session-10・android-contract-10） ---
+
+    @Test
+    fun `shared-session-10 C4 自動の前進は既定速度で始まりセッション中の速度を引き継がない`() = runTest {
+        val preferences = InMemoryPreferencesStore(initialDefaultPlaybackSpeed = PlaybackSpeed.of(1.5)!!)
+        val (pA, pB) = listOf("pA", "pB").map { podcast(id = it) }
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(queueApiClient(pA, pB), player, preferencesStore = preferences)
+        try {
+            coordinator.playNow(pA)
+            emitPlaying(player)
+            coordinator.addToQueue(pB)
+            coordinator.setSpeed(2.0)
+            assertEquals(listOf(1.5f, 2.0f), player.speedCalls)
+
+            emit(player, PlaybackState.Ended(300.0))
+
+            assertEquals(listOf(1.5f, 2.0f, 1.5f), player.speedCalls)
+            assertEquals(Starting(playable(pB), 0.0, 1.5), coordinator.session.value)
+            assertEquals(1.5, preferences.defaultPlaybackSpeed.value.multiplier, 0.0)
+        } finally {
+            coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `android-contract-10 C3 自動の前進は位置の送信の応答を待たずに次を始める`() = runTest {
+        val (pA, pB) = listOf("pA", "pB").map { podcast(id = it) }
+        val gate = CompletableDeferred<Unit>()
+        val apiClient = gatedApiClient(listOf(pA, pB), updateGate = gate)
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(apiClient, player)
+        try {
+            coordinator.playNow(pA)
+            coordinator.addToQueue(pB)
+            emitPlaying(player)
+            assertEquals(Active(playable(pA), 1.0), coordinator.session.value)
+            assertTrue(apiClient.updatePlaybackPositionCalls.isEmpty())
+
+            emit(player, PlaybackState.Ended(300.0))
+
+            assertEquals(listOf("pA" to 300.0), apiClient.updatePlaybackPositionCalls)
+            assertEquals(starting(pB), coordinator.session.value)
+            assertEquals(pB, coordinator.queue.value.current)
+            assertEquals(playable(pB).audioUrl, player.prepareCalls.lastOrNull())
+
+            gate.complete(Unit)
+            runCurrent()
+
+            assertEquals("応答の後: session", starting(pB), coordinator.session.value)
+            assertEquals("応答の後: キューの現在", pB, coordinator.queue.value.current)
+            assertEquals("応答の後: prepare", playable(pB).audioUrl, player.prepareCalls.lastOrNull())
+            assertEquals("応答の後: 位置の送信", listOf("pA" to 300.0), apiClient.updatePlaybackPositionCalls)
+        } finally {
+            gate.complete(Unit)
+            runCurrent()
+            coordinator.stopForSubjectLeave()
+        }
+    }
+
+    // --- 手動の開始の失敗は再生中の player を止めない（shared-session-13） ---
+
+    private class PlayingPa(
+        val coordinator: PlaybackCoordinator,
+        val player: FakePlayerController,
+        val networkMonitor: StubNetworkMonitor,
+    )
+
+    private suspend fun TestScope.givenPlayingPaWithFailingPb(fetchB: suspend () -> Episode): PlayingPa {
+        val pA = podcast(id = "pA")
+        val apiClient = FakePodcastApiClient(
+            onFetchPodcast = { id -> if (id == "pB") fetchB() else pA },
+            onUpdatePlaybackPosition = { _, _ -> pA },
+        )
+        val networkMonitor = StubNetworkMonitor(initialIsOnline = true)
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(apiClient, player, networkMonitor = networkMonitor)
+        coordinator.stoppingIfFails {
+            coordinator.playNow(pA)
+            emitPlaying(player)
+            assertEquals(Active(playable(pA), 1.0), coordinator.session.value)
+            assertEquals(PlaybackState.Playing(0.0, 300.0), player.state.value)
+        }
+        return PlayingPa(coordinator, player, networkMonitor)
+    }
+
+    @Test
+    fun `shared-session-13 C7 再生中の手動の開始が開始前に失敗してもplayerを一時停止しない`() = runTest {
+        class Failure(
+            val label: String,
+            val listedB: Episode,
+            val online: Boolean = true,
+            val fetchB: suspend () -> Episode = { podcast(id = "pB") },
+        )
+        val failures = listOf(
+            Failure("オフラインで未キャッシュ", podcast(id = "pB"), online = false),
+            Failure("一覧の判定が生成中", podcast(id = "pB", status = "processing")),
+            Failure("取得が失敗", podcast(id = "pB"), fetchB = { throw ApiException.NetworkError(IOException("offline")) }),
+        )
+        for (failure in failures) {
+            val scene = givenPlayingPaWithFailingPb(failure.fetchB)
+            try {
+                scene.networkMonitor.setOnline(failure.online)
+                val pausesBefore = scene.player.pauseCallCount
+
+                scene.coordinator.playNow(failure.listedB)
+                runCurrent()
+
+                assertEquals(failure.label, pausesBefore, scene.player.pauseCallCount)
+                assertEquals(failure.label, PlaybackState.Playing(0.0, 300.0), scene.player.state.value)
+                assertEquals(failure.label, Active(playable(podcast(id = "pA")), 1.0), scene.coordinator.session.value)
+            } finally {
+                scene.coordinator.stopForSubjectLeave()
+            }
+        }
+    }
+
+    @Test
+    fun `shared-session-13 C7 再生中の再生ボタンはplayerを一時停止する`() = runTest {
+        val scene = givenPlayingPaWithFailingPb { podcast(id = "pB") }
+        try {
+            val pausesBefore = scene.player.pauseCallCount
+
+            scene.coordinator.togglePlayPause()
+
+            assertEquals(pausesBefore + 1, scene.player.pauseCallCount)
+        } finally {
+            scene.coordinator.stopForSubjectLeave()
+        }
+    }
+
+    // --- 主体が無いときはキャッシュを使わない（shared-leave-10） ---
+
+    private fun cacheHoldingP1OfU1(): AudioCacheManager =
+        AudioCacheManager(FakeFileSystem(), baseDir = "/cache").also { it.cache("u1", "p1", byteArrayOf(1)) }
+
+    @Test
+    fun `shared-leave-10 C5 主体が無いときはキャッシュを使わずオンラインなら取り直して再生する`() = runTest {
+        val fresh = podcast(id = "p1", audioUrl = "https://example.com/p1-fresh.mp3")
+        val apiClient = FakePodcastApiClient(onFetchPodcast = { fresh }, onUpdatePlaybackPosition = { _, _ -> fresh })
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(apiClient, player, cacheHoldingP1OfU1(), currentSubject = { null })
+        try {
+            coordinator.playNow(podcast(id = "p1"))
+
+            assertEquals(listOf("p1"), apiClient.fetchPodcastCalls)
+            assertEquals(listOf("https://example.com/p1-fresh.mp3"), player.prepareCalls)
+        } finally {
+            coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-leave-10 C5 主体が無いときはオフラインでキャッシュがあっても再生しない`() = runTest {
+        val apiClient = apiAnsweringAnyId()
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(
+            apiClient, player, cacheHoldingP1OfU1(), StubNetworkMonitor(initialIsOnline = false), currentSubject = { null },
+        )
+        try {
+            coordinator.playNow(podcast(id = "p1"))
+
+            assertTrue("prepare した: ${player.prepareCalls}", player.prepareCalls.isEmpty())
+            assertTrue("取得した: ${apiClient.fetchPodcastCalls}", apiClient.fetchPodcastCalls.isEmpty())
+            assertEquals("オフラインのため再生できません", coordinator.notice.value.text())
+        } finally {
+            coordinator.stopForSubjectLeave()
+        }
+    }
+
+    @Test
+    fun `shared-leave-10 C5 主体があればオフラインでその主体のキャッシュから再生する`() = runTest {
+        val player = FakePlayerController()
+        val coordinator = newCoordinator(
+            apiAnsweringAnyId(), player, cacheHoldingP1OfU1(), StubNetworkMonitor(initialIsOnline = false), currentSubject = { "u1" },
+        )
+        try {
+            coordinator.playNow(podcast(id = "p1"))
+
+            assertEquals(listOf("file:///cache/audio/u1/p1.mp3"), player.prepareCalls)
+        } finally {
+            coordinator.stopForSubjectLeave()
+        }
     }
 }
