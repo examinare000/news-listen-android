@@ -706,4 +706,63 @@ class NoThrowingDefaultStructureTest {
         assertEquals("ApiClient に無い操作がある", emptyList<String>(), operations.filterNot { it in apiClientNames })
         assertEquals("PodcastApi に置かれた操作がある", emptyList<String>(), operations.filter { it in podcastApiNames })
     }
+
+    /** FCM の解除の操作を呼ぶ行を「パス: 行」で返す（コメント行は除く。レシーバーの無い呼出と関数参照は拾わない）。 */
+    private fun unregisterCallLines(sources: Map<String, String>): List<String> {
+        val call = Regex("""\.\s*unregisterDeviceToken\s*\(""")
+        return sources.flatMap { (path, code) ->
+            code.withoutCommentLines().lines().filter { call.containsMatchIn(it) }.map { "$path: ${it.trim()}" }
+        }
+    }
+
+    /** 解除の endpoint を参照するファイルのパスを返す（コメント行は除く）。 */
+    private fun unregisterEndpointFiles(sources: Map<String, String>): Set<String> {
+        val reference = Regex("""\bApiEndpoint\.UnregisterDeviceToken\b""")
+        return sources.filterValues { reference.containsMatchIn(it.withoutCommentLines()) }.keys
+    }
+
+    @Test
+    fun `android-contract-14 C7 clientはFCMの解除APIを呼ばない`() {
+        val root = resolveMainSourceRoot()
+        val sources = root.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .associate { it.relativeTo(root).invariantSeparatorsPath to it.readText() }
+
+        assertTrue("AppContainer.kt が読めていない", sources.containsKey("di/AppContainer.kt"))
+        assertEquals(emptyList<String>(), unregisterCallLines(sources))
+        assertEquals(setOf("network/OkHttpApiClient.kt"), unregisterEndpointFiles(sources))
+    }
+
+    @Test
+    fun `android-contract-14 C7 解除の呼出の検査は正しい形を通し呼出と別のファイルの参照を落とす`() {
+        val correct = mapOf(
+            "di/AppContainer.kt" to "resetFcm = { fcmTokenRegistrar.onLogout() },",
+            "network/OkHttpApiClient.kt" to "buildRequest(ApiEndpoint.UnregisterDeviceToken, queryParams = params)",
+            "network/ApiClient.kt" to "suspend fun unregisterDeviceToken(token: String, platform: String = \"android\")",
+        )
+        assertEquals(emptyList<String>(), unregisterCallLines(correct))
+        assertEquals(setOf("network/OkHttpApiClient.kt"), unregisterEndpointFiles(correct))
+
+        val call = "resetFcm = { apiClient.unregisterDeviceToken(token) },"
+        assertEquals(
+            listOf("di/AppContainer.kt: $call"),
+            unregisterCallLines(correct + ("di/AppContainer.kt" to call)),
+        )
+        assertEquals(
+            setOf("network/OkHttpApiClient.kt", "other/X.kt"),
+            unregisterEndpointFiles(correct + ("other/X.kt" to "buildRequest(ApiEndpoint.UnregisterDeviceToken)")),
+        )
+
+        val notCalls = listOf(
+            "suspend fun unregisterDeviceToken(token: String)",
+            "override suspend fun unregisterDeviceToken(token: String, platform: String) {",
+            "// apiClient.unregisterDeviceToken(token)",
+            "apiClient.registerDeviceToken(token)",
+        )
+        for (code in notCalls) {
+            val sources = correct + ("other/N.kt" to code)
+            assertEquals(code, emptyList<String>(), unregisterCallLines(sources))
+            assertEquals(code, setOf("network/OkHttpApiClient.kt"), unregisterEndpointFiles(sources))
+        }
+    }
 }
