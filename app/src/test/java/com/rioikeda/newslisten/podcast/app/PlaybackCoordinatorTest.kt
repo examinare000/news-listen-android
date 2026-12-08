@@ -3801,9 +3801,11 @@ class PlaybackCoordinatorTest {
         val player = FakePlayerController()
         lateinit var position: PositionWiring
         val coordinator = newCoordinator(apiAnsweringAnyId(), player, onWiring = { position = it })
-        coordinator.playNow(podcast(id = "pA"))
-        coordinator.queuePbAndPc()
-        assertEquals(starting(podcast(id = "pA")), coordinator.session.value)
+        coordinator.stoppingIfFails {
+            coordinator.playNow(podcast(id = "pA"))
+            coordinator.queuePbAndPc()
+            assertEquals(starting(podcast(id = "pA")), coordinator.session.value)
+        }
         return QueuedScene(coordinator, player, position.store)
     }
 
