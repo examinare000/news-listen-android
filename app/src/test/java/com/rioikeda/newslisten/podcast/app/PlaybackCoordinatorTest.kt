@@ -3849,7 +3849,8 @@ class PlaybackCoordinatorTest {
             val (pA, pB, pC, pD) = listOf("pA", "pB", "pC", "pD").map { podcast(id = it) }
             val gate = CompletableDeferred<Unit>()
             val player = FakePlayerController()
-            val coordinator = newCoordinator(gatedApiClient(listOf(pA, pB, pC, pD), fetchGates = mapOf("pB" to gate)), player)
+            val apiClient = gatedApiClient(listOf(pA, pB, pC, pD), fetchGates = mapOf("pB" to gate))
+            val coordinator = newCoordinator(apiClient, player)
             var job: Job? = null
             var phase = "Given"
             try {
@@ -3860,6 +3861,7 @@ class PlaybackCoordinatorTest {
                 emit(player, PlaybackState.Ended(300.0))
                 assertEquals(Completed(playable(pA)), coordinator.session.value)
                 assertEquals(pA, coordinator.queue.value.current)
+                assertEquals("Given: 自動の前進は pB の取得で止まっている", listOf("pA", "pB"), apiClient.fetchPodcastCalls)
 
                 phase = "取得を止めたまま"
                 job = launch { operation(coordinator) }
