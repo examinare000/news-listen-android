@@ -3801,9 +3801,11 @@ class PlaybackCoordinatorTest {
         val player = FakePlayerController()
         lateinit var position: PositionWiring
         val coordinator = newCoordinator(apiAnsweringAnyId(), player, onWiring = { position = it })
-        coordinator.playNow(podcast(id = "pA"))
-        coordinator.queuePbAndPc()
-        assertEquals(starting(podcast(id = "pA")), coordinator.session.value)
+        coordinator.stoppingIfFails {
+            coordinator.playNow(podcast(id = "pA"))
+            coordinator.queuePbAndPc()
+            assertEquals(starting(podcast(id = "pA")), coordinator.session.value)
+        }
         return QueuedScene(coordinator, player, position.store)
     }
 
@@ -3849,7 +3851,8 @@ class PlaybackCoordinatorTest {
             val (pA, pB, pC, pD) = listOf("pA", "pB", "pC", "pD").map { podcast(id = it) }
             val gate = CompletableDeferred<Unit>()
             val player = FakePlayerController()
-            val coordinator = newCoordinator(gatedApiClient(listOf(pA, pB, pC, pD), fetchGates = mapOf("pB" to gate)), player)
+            val apiClient = gatedApiClient(listOf(pA, pB, pC, pD), fetchGates = mapOf("pB" to gate))
+            val coordinator = newCoordinator(apiClient, player)
             var job: Job? = null
             var phase = "Given"
             try {
@@ -3860,6 +3863,7 @@ class PlaybackCoordinatorTest {
                 emit(player, PlaybackState.Ended(300.0))
                 assertEquals(Completed(playable(pA)), coordinator.session.value)
                 assertEquals(pA, coordinator.queue.value.current)
+                assertEquals("Given: 自動の前進は pB の取得で止まっている", listOf("pA", "pB"), apiClient.fetchPodcastCalls)
 
                 phase = "取得を止めたまま"
                 job = launch { operation(coordinator) }
@@ -4227,6 +4231,14 @@ class PlaybackCoordinatorTest {
             assertEquals(starting(pB), coordinator.session.value)
             assertEquals(pB, coordinator.queue.value.current)
             assertEquals(playable(pB).audioUrl, player.prepareCalls.lastOrNull())
+
+            gate.complete(Unit)
+            runCurrent()
+
+            assertEquals("応答の後: session", starting(pB), coordinator.session.value)
+            assertEquals("応答の後: キューの現在", pB, coordinator.queue.value.current)
+            assertEquals("応答の後: prepare", playable(pB).audioUrl, player.prepareCalls.lastOrNull())
+            assertEquals("応答の後: 位置の送信", listOf("pA" to 300.0), apiClient.updatePlaybackPositionCalls)
         } finally {
             gate.complete(Unit)
             runCurrent()
