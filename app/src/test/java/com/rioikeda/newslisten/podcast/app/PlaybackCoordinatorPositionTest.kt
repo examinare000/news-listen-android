@@ -280,6 +280,51 @@ class PlaybackCoordinatorPositionTest {
         coordinator.stopForSubjectLeave()
     }
 
+    // --- 完聴の送信は再送しない ---
+
+    @Test
+    fun `shared-sync-08 C8 完聴の送信の失敗は再送の契機があっても送り直さない`() = runTest {
+        val p1 = ep("p1")
+        var positionFails = true
+        val apiClient = FakePodcastApiClient(
+            onFetchPodcast = { p1 },
+            onUpdatePlaybackPosition = { _, _ ->
+                if (positionFails) {
+                    positionFails = false
+                    throw ApiException.NetworkError(IOException("offline"))
+                }
+                p1
+            },
+            onMarkCompleted = { throw ApiException.NetworkError(IOException("offline")) },
+        )
+        val player = FakePlayerController()
+        val monitor = StubNetworkMonitor(initialIsOnline = true)
+        val wired = wire(apiClient, player, monitor)
+        try {
+            wired.coordinator.playNow(p1)
+            emitPlaying(player)
+            emit(player, PlaybackState.Ended(600.0))
+            assertEquals("Given: 完聴の送信は 1 回失敗した", listOf("p1"), apiClient.markCompletedCalls)
+            assertEquals("Given: 位置の送信は 1 回失敗した", listOf("p1" to 600.0), apiClient.updatePlaybackPositionCalls)
+
+            monitor.setOnline(false)
+            runCurrent()
+            monitor.setOnline(true)
+            runCurrent()
+            assertEquals("対照: 位置は接続の復帰で再送する", listOf("p1" to 600.0, "p1" to 600.0), apiClient.updatePlaybackPositionCalls)
+
+            wired.commands.resendUnsent("u1")
+            runCurrent()
+            advanceTimeBy(600_000)
+            runCurrent()
+
+            assertEquals(listOf("p1"), apiClient.markCompletedCalls)
+            assertEquals(listOf("p1" to 600.0, "p1" to 600.0), apiClient.updatePlaybackPositionCalls)
+        } finally {
+            wired.coordinator.stopForSubjectLeave()
+        }
+    }
+
     // --- 接続の復帰 ---
 
     @Test
