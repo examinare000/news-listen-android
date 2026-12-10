@@ -216,15 +216,15 @@ class ResumePromptPresentationTest {
         .replace("dismissButton", "confirmButton")
         .replace("placeholder", "dismissButton")
 
-    /** ダイアログの `title = { … }` の本体が見出しの資源を出していなければ違反を返す。 */
+    /** ダイアログの `title = { … }` の本体が、見出しの資源を出す `Text` の 1 つだけでなければ違反を返す。 */
     private fun resumeTitleViolations(code: String): List<String> {
         val dialog = resumeDialogOf(code) ?: return listOf("再開の確認の AlertDialog を切り出せない")
         val title = Regex("""\btitle\s*=\s*\{""").find(dialog) ?: return listOf("title の引数が無い")
         val end = closingIndexOf(dialog, title.range.last)
         if (end < 0) return listOf("title の本体を切り出せない")
-        val body = dialog.substring(title.range.last + 1, end)
-        val resource = Regex("""stringResource\(\s*R\.string\.resume_prompt_title\s*\)""")
-        return if (resource.containsMatchIn(body)) emptyList() else listOf("title が見出しの資源を出さない: $body")
+        val body = dialog.substring(title.range.last + 1, end).trim()
+        val resourceTextOnly = Regex("""Text\(\s*stringResource\(\s*R\.string\.resume_prompt_title\s*\)\s*\)""")
+        return if (resourceTextOnly.matches(body)) emptyList() else listOf("title が見出しの資源を出さない: $body")
     }
 
     @Test
@@ -243,12 +243,34 @@ class ResumePromptPresentationTest {
 
         val title = "title = { Text(stringResource(R.string.resume_prompt_title)) },"
         val otherResource = resumeDialogSample.replace("R.string.resume_prompt_title", "R.string.resume_prompt_message")
-        assertFalse("別の資源", resumeTitleViolations(otherResource).isEmpty())
-        assertFalse("title の引数が無い", resumeTitleViolations(resumeDialogSample.replace(title, "")).isEmpty())
+        assertEquals("別の資源", listOf(TITLE_NOT_RESOURCE), violationKinds(resumeTitleViolations(otherResource)))
+        assertEquals(
+            "title の引数が無い",
+            listOf("title の引数が無い"),
+            resumeTitleViolations(resumeDialogSample.replace(title, "")),
+        )
         val literal = resumeDialogSample.replace(title, "title = { Text(\"どちらの位置から続けますか\") },")
-        assertFalse("文字列の直書き", resumeTitleViolations(literal).isEmpty())
+        assertEquals("文字列の直書き", listOf(TITLE_NOT_RESOURCE), violationKinds(resumeTitleViolations(literal)))
         val noDialog = resumeDialogSample.replace("resumePrompt?.let", "other?.let")
-        assertFalse("ダイアログを切り出せない", resumeTitleViolations(noDialog).isEmpty())
+        assertEquals("ダイアログを切り出せない", listOf(NO_DIALOG), resumeTitleViolations(noDialog))
+    }
+
+    @Test
+    fun `shared-sync-14 C4 見出しの検査は他の資源を連結した見出しを落とす`() {
+        val concatenated = resumeDialogSample.replace(
+            "Text(stringResource(R.string.resume_prompt_title))",
+            "Text(stringResource(R.string.resume_prompt_title) + stringResource(R.string.resume_prompt_message))",
+        )
+
+        assertEquals(listOf(TITLE_NOT_RESOURCE), violationKinds(resumeTitleViolations(concatenated)))
+    }
+
+    @Test
+    fun `shared-sync-14 C4 見出しの検査は見出しの後に2つ目の要素を置いた形を落とす`() {
+        val title = "Text(stringResource(R.string.resume_prompt_title))"
+        val secondElement = resumeDialogSample.replace(title, "$title\nText(formatTime(prompt.otherDeviceSeconds))")
+
+        assertEquals(listOf(TITLE_NOT_RESOURCE), violationKinds(resumeTitleViolations(secondElement)))
     }
 
     private val expectedResumePromptStrings = mapOf(
@@ -335,25 +357,38 @@ class ResumePromptPresentationTest {
             "confirmButton = {",
             "confirmButton = {\nTextButton(onClick = { viewModel.dismissResumePrompt() }) { Text(\"x\") }",
         )
-        assertFalse("別の種類のボタンを足す", resumePressableViolations(textButton).isEmpty())
+        assertEquals(
+            "別の種類のボタンを足す",
+            listOf("onClick = が 2 つでない（実際: 3）"),
+            resumePressableViolations(textButton),
+        )
         val clickable = resumeDialogSample.replace(
             "confirmButton = {",
             "confirmButton = {\nText(\"x\", modifier = Modifier.clickable { })",
         )
-        assertFalse("clickable を足す", resumePressableViolations(clickable).isEmpty())
+        assertEquals("clickable を足す", listOf("clickable がある（実際: 1）"), resumePressableViolations(clickable))
         val oneButton = resumeDialogSample.substringBefore("dismissButton = {") + "dismissButton = {},\n    )\n}"
-        assertFalse("ボタンが 1 つ", resumePressableViolations(oneButton).isEmpty())
+        assertEquals(
+            "ボタンが 1 つ",
+            listOf("onClick = が 2 つでない（実際: 1）"),
+            resumePressableViolations(oneButton),
+        )
         val noDialog = resumeDialogSample.replace("resumePrompt?.let", "other?.let")
-        assertFalse("ダイアログを切り出せない", resumePressableViolations(noDialog).isEmpty())
+        assertEquals("ダイアログを切り出せない", listOf(NO_DIALOG), resumePressableViolations(noDialog))
     }
 
-    /** 各ボタンの中身が文言の資源を出す `Text` の 1 つだけでなければ違反を返す。 */
+    /**
+     * `Button(` が 2 つでないか、各ボタンの中身が文言の資源を出す `Text` の 1 つだけでなければ違反を返す。
+     * 数も見るのは、片方を別の部品に替えるとその中身が検査の対象から外れるため。
+     */
     private fun resumeButtonContentViolations(code: String): List<String> {
         val dialog = resumeDialogOf(code) ?: return listOf("再開の確認の AlertDialog を切り出せない")
         val buttons = Regex("""\bButton\(""").findAll(dialog).toList()
         if (buttons.isEmpty()) return listOf("ダイアログに Button( が無い")
+        val countViolations =
+            if (buttons.size == 2) emptyList() else listOf("Button( が 2 つでない（実際: ${buttons.size}）")
         val resourceTextOnly = Regex("""Text\(\s*stringResource\(\s*R\.string\.resume_prompt_\w+\s*\)\s*\)""")
-        return buttons.mapNotNull { match ->
+        return countViolations + buttons.mapNotNull { match ->
             val argumentsEnd = closingIndexOf(dialog, match.range.last)
             val contentStart = if (argumentsEnd < 0) -1 else dialog.indexOf('{', argumentsEnd)
             val contentEnd = if (contentStart < 0) -1 else closingIndexOf(dialog, contentStart)
@@ -378,20 +413,73 @@ class ResumePromptPresentationTest {
             otherLabel,
             "Text(stringResource(R.string.resume_prompt_other_device) + \" \" + formatTime(prompt.otherDeviceSeconds))",
         )
-        assertFalse("位置の連結", resumeButtonContentViolations(concatenated).isEmpty())
+        assertEquals(
+            "位置の連結",
+            listOf(BUTTON_CONTENT_NOT_RESOURCE),
+            violationKinds(resumeButtonContentViolations(concatenated)),
+        )
         val formatArgument = resumeDialogSample.replace(
             otherLabel,
             "Text(stringResource(R.string.resume_prompt_other_device, formatTime(prompt.otherDeviceSeconds)))",
         )
-        assertFalse("資源の 2 つ目の引数", resumeButtonContentViolations(formatArgument).isEmpty())
+        assertEquals(
+            "資源の 2 つ目の引数",
+            listOf(BUTTON_CONTENT_NOT_RESOURCE),
+            violationKinds(resumeButtonContentViolations(formatArgument)),
+        )
         val secondText = resumeDialogSample.replace(thisLabel, "$thisLabel\nText(formatTime(prompt.thisDeviceSeconds))")
-        assertFalse("2 つ目の Text", resumeButtonContentViolations(secondText).isEmpty())
+        assertEquals(
+            "2 つ目の Text",
+            listOf(BUTTON_CONTENT_NOT_RESOURCE),
+            violationKinds(resumeButtonContentViolations(secondText)),
+        )
         val template = resumeDialogSample.replace(
             thisLabel,
             "Text(\"\${stringResource(R.string.resume_prompt_this_device)}\")",
         )
-        assertFalse("文字列テンプレート", resumeButtonContentViolations(template).isEmpty())
+        assertEquals(
+            "文字列テンプレート",
+            listOf(BUTTON_CONTENT_NOT_RESOURCE),
+            violationKinds(resumeButtonContentViolations(template)),
+        )
         val noButton = resumeDialogSample.replace("Button(onClick", "Chip(onClick")
-        assertFalse("Button( が無い", resumeButtonContentViolations(noButton).isEmpty())
+        assertEquals("Button( が無い", listOf("ダイアログに Button( が無い"), resumeButtonContentViolations(noButton))
+    }
+
+    @Test
+    fun `shared-sync-14 C12 ボタンの中身の検査は片方を TextButton にして位置を連結した形を落とす`() {
+        val textButtonWithPosition = resumeDialogSample
+            .replace(
+                "Button(onClick = { scope.launch { viewModel.choosePosition(ResumeChoice.OtherDevice)",
+                "TextButton(onClick = { scope.launch { viewModel.choosePosition(ResumeChoice.OtherDevice)",
+            )
+            .replace(
+                "Text(stringResource(R.string.resume_prompt_other_device))",
+                "Text(stringResource(R.string.resume_prompt_other_device) + formatTime(prompt.otherDeviceSeconds))",
+            )
+
+        assertEquals(
+            listOf("Button( が 2 つでない（実際: 1）"),
+            resumeButtonContentViolations(textButtonWithPosition),
+        )
+    }
+
+    @Test
+    fun `shared-sync-14 C12 ボタンの中身の検査は Button が3つの形を落とす`() {
+        val threeButtons = resumeDialogSample.replace(
+            "confirmButton = {",
+            "confirmButton = {\nButton(onClick = { }) { Text(stringResource(R.string.resume_prompt_this_device)) }",
+        )
+
+        assertEquals(listOf("Button( が 2 つでない（実際: 3）"), resumeButtonContentViolations(threeButtons))
+    }
+
+    /** 違反の文から、対象の本文を写した可変部分を除いた種類を返す。 */
+    private fun violationKinds(violations: List<String>): List<String> = violations.map { it.substringBefore(":") }
+
+    private companion object {
+        const val NO_DIALOG = "再開の確認の AlertDialog を切り出せない"
+        const val TITLE_NOT_RESOURCE = "title が見出しの資源を出さない"
+        const val BUTTON_CONTENT_NOT_RESOURCE = "ボタンの中身が文言の資源の Text 1 つでない"
     }
 }
